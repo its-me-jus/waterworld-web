@@ -73,6 +73,7 @@ export async function addPalms(island: Island, lowPower: boolean) {
       mesh.castShadow = mesh.receiveShadow = true
       island.group.add(mesh)
     }
+    for (const [x, z] of trees) island.shadePalm(x, z)
   } catch (error) {
     console.warn('[palms] keeping the procedural grove', error)
   }
