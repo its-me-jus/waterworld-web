@@ -86,6 +86,29 @@ try {
     .filter(name => !window.ww.island.group.getObjectByName(name)?.geometry.attributes.position.count))
   assert.deepEqual(missing, [], 'Missing island meshes: ' + missing.join(', '))
 
+  // Check all the generated ground cover, including batches culled from the
+  // landing camera. The palms and their shadows belong at the beach edge.
+  const planting = await page.evaluate(() => {
+    const { island } = window.ww
+    const layers = new Set(['grassParts', 'scrubParts', 'scrubLeaves', 'bloomParts', 'fernParts', 'broadTrunks', 'jungleTrunks'])
+    const intrusions = new Set()
+    let inlandGrass = 0
+    for (const m of island.group.children) {
+      if (m.name === 'reedParts' || m.name === 'wrackParts') intrusions.add(m.name)
+      if (!layers.has(m.name)) continue
+      const p = m.geometry.attributes.position
+      for (let i = 0; i < p.count; i++) {
+        const x = p.getX(i) + island.centre.x, z = p.getZ(i) + island.centre.z
+        const y = island.sandHeightAt(x, z)
+        if (Number.isFinite(y) && Math.abs(p.getY(i) - y) <= 1) intrusions.add(m.name)
+        if (!Number.isFinite(y) && m.name === 'grassParts') inlandGrass++
+      }
+    }
+    return { intrusions: [...intrusions], inlandGrass }
+  })
+  assert.deepEqual(planting.intrusions, [], 'Ground vegetation intersects open sand')
+  assert(planting.inlandGrass > 0, 'Missing inland ground cover')
+
   // Replay just the physics between draws. Both approaches should reach the
   // same strip of dry beach, even when the pilot uses the brakes to flare.
   const results = await page.evaluate(() => {

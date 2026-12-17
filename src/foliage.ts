@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { DETAIL_TILE, groundDetail } from './groundtex'
+import { createBeachWash } from './beach-wash'
 import { skyFill, skyFillUniform } from './skyfill'
 
 /**
@@ -19,6 +20,7 @@ import { skyFill, skyFillUniform } from './skyfill'
  */
 
 export type FoliageRig = {
+  updateWash: (eye: THREE.Vector3, time: number) => void
   /** Shared clock, wind and cloud deck — one write per frame drives every batch. */
   update: (
     time: number,
@@ -70,6 +72,7 @@ export type FoliageParams = THREE.MeshStandardMaterialParameters & {
    * plane without it.
    */
   ground?: boolean
+  coastUV?: THREE.Vector3
   /**
    * Weight the emissive fill by which way the surface faces: full on top,
    * a third underneath. For stone, whose fill otherwise lights every face the
@@ -520,6 +523,9 @@ const groundNormalBody = /* glsl */ `
         bump.xz += vec2(0.7071, -0.7071) * (jB - gNoise(vec2(across * 0.85 + 0.3, 1.9))) * 1.0 * cliffN * jointNear;
       }
     }
+    // Wave-washed sand is flatter than the forest floor. Keep the original
+    // slope and the finer grain, but lose the metre-wide lumps in the wash.
+    bump *= 1.0 - smoothstep(0.28, 0.93, vSandW) * (0.58 + 0.31 * gWetness);
     vec3 nw = normalize((vec4(normal, 0.0) * viewMatrix).xyz + bump);
     normal = normalize((viewMatrix * vec4(nw, 0.0)).xyz);
     normal = gDetailBump(normal, -vViewPosition, vec2(dFdx(gDetailH), dFdy(gDetailH)) + gDetailD);
@@ -612,10 +618,8 @@ const beachRampBody = /* glsl */ `
       // Lagoon sand stays pale a few metres down — coral sand is near white,
       // and it is what makes the water over it turquoise rather than teal
       vec3 sand = mix(${glslColor('#4f6458')}, ${glslColor('#cbbb95')}, smoothstep(-12.0, -3.0, ys));
-      sand = mix(sand, ${glslColor('#c8a779')}, smoothstep(-1.2, -0.3, ys));
-      float wetBand = smoothstep(-1.1, 0.2, ys) * (1.0 - smoothstep(0.5, 2.6, ys));
-      sand = mix(sand, ${glslColor('#b0a082')}, wetBand * (0.28 + sandGrit * 0.18));
-      sand = mix(sand, ${glslColor('#fff0ca')}, smoothstep(0.85, 3.9, ys));
+      sand = mix(sand, ${glslColor('#e9cfaa')}, smoothstep(-1.9, -0.55, ys));
+      sand = mix(sand, ${glslColor('#fff1d4')}, smoothstep(0.20, 2.1, ys - uTide + (sandGrit - 0.5) * 0.55));
       // vSandW is interpolated between corners, so a triangle with one low
       // corner on a steep wall smears pale sand up the rock as a wedge. A
       // beach does not exist far above the tide: cut it by the pixel's height.
@@ -701,7 +705,8 @@ const groundColorBody = /* glsl */ `
       shading += (tussock - 0.5) * 0.3 * tussockFade;
       shading += (blade - 0.5) * 0.22 * bladeFade;
     #endif
-    diffuseColor.rgb = patched * shading;
+    float cleanSand = smoothstep(0.35, 0.94, vSandW);
+    diffuseColor.rgb = mix(patched * shading, diffuseColor.rgb * (0.62 + 0.38 * shading), cleanSand);
 
     // Rock faces. The vertex paint already turns steep ground to stone, but a
     // whole cliff came out one tone per facet — a smooth slab. This is basalt,
@@ -766,7 +771,7 @@ const groundColorBody = /* glsl */ `
     // or two and the tiling would start to show.
     float detFade = 1.0 - smoothstep(22.0, 50.0, gDist);
     float sandAmt = clamp(vSandW, 0.0, 1.0) * (1.0 - smoothstep(7.0, 14.0, vGroundPos.y));
-    diffuseColor.rgb *= mix(1.0, 0.8 + det.r * 0.4, sandAmt * detFade);
+    diffuseColor.rgb *= mix(1.0, 0.83 + det.r * 0.34, sandAmt * detFade);
     // Litter thickest where the floor is darkest, under the roof; thin on the
     // open lawn, none on sand or bare rock. Drifts by a slow noise too.
     float soil = green * (1.0 - cliff) * (1.0 - sandAmt);
@@ -787,40 +792,43 @@ const groundColorBody = /* glsl */ `
     float cliffFade = 1.0 - smoothstep(40.0, 120.0, gDist);
     diffuseColor.rgb *= mix(1.0, 0.8 + rockDet * 0.4, cliff * cliffFade);
 
-    // Live tide wetness — the painted beach was a fixed band; the foreshore
-    // now darkens and cools where the water actually sits, and sheens a touch.
+    // A broader damp band holds the colour of the tide. A narrower film on
+    // newly exposed sand catches the sky and drains as the wave recedes.
     float relative = vGroundPos.y - uTide;
-    float sandMask = 1.0 - smoothstep(3.5, 11.0, vGroundPos.y);
-    float awash =
-      (1.0 - smoothstep(-0.35, 1.55, relative)) *
-      smoothstep(-7.0, -0.15, relative);
-    // Soft lace of darker sand just above the lip — recently washed
-    float swash = smoothstep(0.05, 0.55, relative) * (1.0 - smoothstep(0.9, 2.2, relative));
-    float wetNoise = 0.72 + 0.28 * gNoise(gp * 0.85 + vec2(uTide * 0.4, 0.0));
-    gWetness = clamp((awash * 0.92 + swash * 0.55) * sandMask * wetNoise, 0.0, 1.0);
-    // Wet coral sand holds its pale mineral colour. Most of the change is
-    // sheen, not a second dark-brown stripe painted over the beach ramp.
-    vec3 wetTint = diffuseColor.rgb * vec3(0.72, 0.79, 0.81);
-    diffuseColor.rgb = mix(diffuseColor.rgb, wetTint, gWetness * 0.62);
+    float mottling = (gNoise(gp * 0.85) - 0.5) * 0.15 + (fine - 0.5) * 0.25;
+    float damp = (1.0 - smoothstep(0.44, 1.43, relative + mottling)) * smoothstep(-5.0, -0.2, relative);
+    vec2 fromCentre = gp - uWashFrame.xy;
+    if (sandAmt > 0.02 && abs(relative) < 2.4 && gDist < 16.0) {
+      vec2 recent = textureLod(uWash, fromCentre * uWashFrame.z + 0.5, 0.0).rg;
+      float highWater = (mix(recent.r, recent.g, uWashFrame.w) - 0.5) * 6.0;
+      float margin = vGroundPos.y - highWater + mottling * 0.42 + (det.r - 0.5) * 0.023;
+      gFilm = (1.0 - smoothstep(0.015, 0.19, margin)) * smoothstep(-0.95, -0.27, relative)
+        * (1.0 - smoothstep(10.0, 16.0, gDist)) * cleanSand;
+    }
+    gWetness = max(0.59 * damp, gFilm);
+    diffuseColor.rgb *= mix(vec3(1.0), vec3(0.56, 0.61, 0.64), damp * (0.53 + 0.35 * cleanSand));
+    totalEmissiveRadiance += diffuseColor.rgb * uSkyFill * (0.032 * cleanSand);
 
     // Relief for the bump: grain and wind ripples on dry sand (water smooths
     // both), a few millimetres of leaf over the soil, centimetres on rock.
     // Ripples run across the trade wind about a hand apart, so they are gone
     // by ten metres, before they alias.
-    float rippleAmt = sandAmt * smoothstep(2.2, 4.0, vGroundPos.y) * (1.0 - smoothstep(3.0, 10.0, gDist));
-    float rp = dot(gp, vec2(0.83, 0.56)) * 26.0 + gNoise(gp * 0.9) * 7.0 + gNoise(gp * 3.1) * 1.5;
+    float rippleAmt = sandAmt * smoothstep(0.85, 2.2, relative) * (1.0 - smoothstep(3.0, 10.0, gDist))
+      * smoothstep(0.25, 0.69, fine);
+    float rp = dot(gp, vec2(0.83, 0.56)) * 22.0 + gNoise(gp * 0.65) * 10.0 + gNoise(gp * 2.6) * 1.35;
     float ripple = pow(0.5 + 0.5 * sin(rp), 1.6);
     float tidalRipple = sandAmt * smoothstep(-7.0, -2.0, relative) *
       (1.0 - smoothstep(0.0, 1.2, relative)) * (1.0 - smoothstep(5.0, 18.0, gDist));
-    float tidalRidge = sin(dot(gp, vec2(0.57, 0.82)) * 18.0 + gNoise(gp * 1.2) * 3.5);
-    diffuseColor.rgb *= 1.0 + tidalRidge * tidalRipple * 0.045;
+    float tidalRidge = sin(dot(gp, vec2(0.57, 0.82)) * 18.0 + gNoise(gp * 1.2) * 3.5 + fine * 7.0);
+    tidalRipple *= 0.16 + 0.65 * smoothstep(0.03, 0.8, -relative);
+    diffuseColor.rgb *= 1.0 + tidalRidge * tidalRipple * 0.028;
     // The ripples are smooth from one pixel to the next, so they stay a height
     // and are differenced on screen. Grain, leaves and rock change pixel by
     // pixel, so their slopes come from the second and third taps.
-    gDetailH = (ripple * 0.02 * rippleAmt + tidalRidge * tidalRipple * 0.008) * detFade;
+    gDetailH = (ripple * 0.004 * rippleAmt + tidalRidge * tidalRipple * 0.0025) * detFade;
     float leafH = leafMask * det.g;
     gDetailD =
-      vec2(detX.r - det.r, detY.r - det.r) * (sandAmt * 0.0022 * (1.0 - gWetness) * detFade) +
+      vec2(detX.r - det.r, detY.r - det.r) * (sandAmt * 0.0013 * (1.0 - gWetness) * detFade) +
       vec2(smoothstep(0.03, 0.12, detX.g) * detX.g - leafH, smoothstep(0.03, 0.12, detY.g) * detY.g - leafH) *
         (litterAmt * 0.012 * detFade) +
       rockD * (cliff * 0.08 * cliffFade);
@@ -858,12 +866,25 @@ const shapedFillBody = /* glsl */ `
 const groundWetPars = /* glsl */ `
 uniform float uTide;
 uniform float uSkyFill;
+uniform sampler2D uWash;
+uniform vec4 uWashFrame;
+uniform vec3 uCoastUV;
 float gWetness = 0.0;
+float gFilm = 0.0;
 `
 
 const groundWetBody = /* glsl */ `
-  roughnessFactor = mix(roughnessFactor, 0.22, gWetness * 0.92);
-  metalnessFactor = mix(metalnessFactor, 0.06, gWetness * 0.55);
+  roughnessFactor = mix(roughnessFactor, 0.31, gWetness);
+  #ifdef USE_AOMAP
+    float contact = texture2D(aoMap, vAoMapUv * uCoastUV.z + uCoastUV.xy).g;
+    diffuseColor.rgb *= 0.18 + 0.82 * contact;
+  #endif
+  // Only a thin film left by a receding wave reflects the sky. The
+  // reflection strengthens towards grazing angles and vanishes at night.
+  vec3 toEye = normalize(cameraPosition - vGroundPos);
+  float grazing = 1.0 - smoothstep(0.0, 0.90, abs(toEye.y));
+  totalEmissiveRadiance += gFilm * uSkyFill * (0.04 + 0.33 * grazing) *
+    mix(uHaze, vec3(0.19, 0.41, 0.63), 0.38);
 `
 
 /**
@@ -899,6 +920,7 @@ export function createFoliage(haze: THREE.Color, opts: { lowPower?: boolean } = 
   const uCloudDrift = { value: new THREE.Vector2() }
   const uCloudShadow = { value: 0.45 }
   const uTide = { value: 0 }
+  const wash = createBeachWash()
   // Painted on first use; the island's terrain and stones share it
   const uDetail = { value: null as THREE.Texture | null }
   const uCanopy = { value: null as THREE.Texture | null }
@@ -911,6 +933,7 @@ export function createFoliage(haze: THREE.Color, opts: { lowPower?: boolean } = 
       translucency = 0,
       throughColor,
       ground = false,
+      coastUV,
       shadowedBleed = false,
       shapedFill = false,
       stone = false,
@@ -1060,8 +1083,16 @@ export function createFoliage(haze: THREE.Color, opts: { lowPower?: boolean } = 
 
       if (ground) {
         shader.uniforms.uTide = uTide
+        shader.uniforms.uWash = { value: wash.texture }
+        shader.uniforms.uWashFrame = { value: wash.frame }
+        shader.uniforms.uCoastUV = { value: coastUV }
         shader.uniforms.uSkyFill = skyFillUniform
         shader.fragmentShader = shader.fragmentShader
+          // Stable filter positions avoid a woven screen-space pattern in
+          // the long, soft-edged palm shadows on the beach.
+          .replace('#include <shadowmap_pars_fragment>', THREE.ShaderChunk.shadowmap_pars_fragment
+            .replace('interleavedGradientNoise( gl_FragCoord.xy )', '0.125')
+            .replace('shadowRadius * texelSize.x', 'shadowRadius * 0.64 * texelSize.x'))
           .replace('#include <color_fragment>', `#include <color_fragment>\n${groundColorBody}`)
           .replace(
             '#include <normal_fragment_begin>',
@@ -1183,5 +1214,5 @@ export function createFoliage(haze: THREE.Color, opts: { lowPower?: boolean } = 
     uHazeDensity.value = 0.0021 * k
   }
 
-  return { update, setSun, setHazeScale, setCanopy, material, mesh }
+  return { update, updateWash: wash.update, setSun, setHazeScale, setCanopy, material, mesh }
 }
