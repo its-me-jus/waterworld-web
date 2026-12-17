@@ -120,20 +120,6 @@ body.underwater #bubbles {
   display: block;
 }
 
-.stick {
-  position: absolute;
-  bottom: max(1.25rem, env(safe-area-inset-bottom));
-  width: 128px;
-  height: 128px;
-  border-radius: 50%;
-  border: 2px solid rgba(200, 230, 245, 0.35);
-  background: rgba(8, 20, 28, 0.4);
-  pointer-events: auto;
-  touch-action: none;
-  user-select: none;
-  z-index: 1;
-}
-
 .look-pad {
   position: absolute;
   inset: 0;
@@ -141,79 +127,112 @@ body.underwater #bubbles {
   touch-action: none;
 }
 
-/* Desktop mouse-look uses pointer lock on the canvas — don't steal clicks. */
-@media (hover: hover) and (pointer: fine) {
-  body:not(.touch-ui) .look-pad {
-    pointer-events: none;
-  }
-
+.stick, .touch-actions {
+  position: absolute;
+  z-index: 1;
+  bottom: max(2rem, calc(env(safe-area-inset-bottom) + 1rem));
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+  color: #f4f4e8;
 }
 
+.stick, .touch-btn {
+  pointer-events: auto;
+  border-radius: 50%;
+  border: 1px solid #eff9e675;
+  background: radial-gradient(circle at 50% 28%, #1e494f73, #04212bb3);
+  box-shadow: 0 2px 12px #03202730, inset 0 0 0 3px #09282b29;
+}
 .stick-move {
   left: max(1rem, env(safe-area-inset-left));
+  width: 112px;
+  height: 112px;
 }
-
+.stick > *, .touch-btn > * { pointer-events: none; }
+.stick-dial, .stick-bearing { position: absolute; inset: 0; width: 100%; height: 100%; }
+.stick-dial { fill: none; stroke: #e7f4ebaa; stroke-width: 1.6; stroke-linecap: round; }
+.stick-dial circle { stroke-opacity: 0.58; }
+.stick-bearing { opacity: 0; z-index: 1; }
+.stick-bearing::before {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border-radius: 50%;
+  border: 3px solid transparent;
+  border-top-color: #f6dda2;
+  clip-path: polygon(50% 50%, 22% 0, 78% 0);
+}
+.stick.moving .stick-bearing { opacity: 1; }
 .stick-knob {
   position: absolute;
   top: 50%;
   left: 50%;
-  width: 52px;
-  height: 52px;
-  margin: 0;
+  width: 42px;
+  height: 42px;
   border-radius: 50%;
-  background: rgba(180, 220, 240, 0.55);
-  border: 2px solid rgba(255, 255, 255, 0.45);
+  background: radial-gradient(circle at 42% 25%, #e7fbf0ab, #afd8d761);
+  border: 1px solid #f3ffefa8;
+  box-shadow: 0 3px 9px #08213152, inset 0 0 0 3px #d5f8ff26;
   transform: translate(-50%, -50%);
-  will-change: transform;
+  transition: transform 130ms ease-out;
 }
-
+.stick.active .stick-knob { transition: none; background-color: #b4d9c962; }
+.stick-label, .touch-btn small {
+  font: 600 0.57rem/1.15 'Segoe UI', system-ui, sans-serif;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+  text-shadow: 0 1px 4px #041b22, 0 1px 1px #092830;
+}
 .stick-label {
   position: absolute;
   left: 0;
   right: 0;
-  bottom: -1.35rem;
+  bottom: -1.25rem;
   text-align: center;
-  font-size: 0.65rem;
-  letter-spacing: 0.08em;
-  color: rgba(200, 230, 245, 0.65);
-  pointer-events: none;
+  letter-spacing: 0.18em;
 }
-
 .touch-actions {
-  position: absolute;
   right: max(1rem, env(safe-area-inset-right));
-  bottom: max(1.25rem, env(safe-area-inset-bottom));
-  z-index: 1;
   display: flex;
   flex-direction: column;
-  gap: 0.65rem;
-  pointer-events: auto;
+  gap: 0.62rem;
+  pointer-events: none;
 }
-
 .touch-btn {
-  width: 56px;
-  height: 56px;
-  border-radius: 50%;
-  border: 2px solid rgba(200, 230, 245, 0.4);
-  background: rgba(8, 20, 28, 0.5);
-  color: #e8f4fa;
-  font-size: 1.15rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  width: 64px;
+  height: 64px;
+  padding: 0;
+  color: inherit;
   touch-action: none;
-  user-select: none;
 }
-
-.touch-btn.active {
-  background: rgba(90, 170, 200, 0.55);
-  border-color: rgba(255, 255, 255, 0.65);
+.touch-btn[hidden] { display: none; }
+.touch-btn svg {
+  width: 24px;
+  height: 24px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.7;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  filter: drop-shadow(0 1px 2px #031b2588);
 }
-
-@media (min-width: 900px) and (pointer: fine) {
-  .stick {
-    width: 118px;
-    height: 118px;
-    opacity: 0.85;
-  }
-
+.touch-btn.low, .touch-btn.active, .touch-btn:active {
+  color: #ffebbd;
+  border-color: #f8d999;
+  background-color: #123839d4;
+  box-shadow: inset 0 0 0 3px #f8d9992b;
+}
+.touch-btn.low .lower, .touch-btn:not(.low) .stand,
+#touch-controls[data-mode="glide"] .up, #touch-controls:not([data-mode="glide"]) .flare { display: none; }
+@media (prefers-reduced-motion: reduce) {
+  .stick-knob { transition: none; }
 }
 
 /* —— whisper lines —— */
@@ -304,8 +323,22 @@ body.film #sea-help {
 body.touch-ui #control-hint { bottom: max(11.25rem, calc(env(safe-area-inset-bottom) + 9.5rem)); max-width: min(27rem, calc(100vw - 3.5rem)); }
 body.touch-ui #whisper { bottom: 38%; }
 
-#app:has(.ww-dock:not([hidden])) #control-hint {
+#app:has(.ww-dock:not([hidden])) #control-hint,
+#app:has(.ww-dock[data-kind="npc"]:not([hidden])) #whisper {
   opacity: 0;
+}
+#app:has(.ww-dock[data-kind="npc"]:not([hidden])) #depth {
+  top: max(5rem, calc(env(safe-area-inset-top) + 4rem));
+  left: max(1rem, env(safe-area-inset-left));
+  transform: none;
+}
+@media (orientation: portrait) {
+  body.touch-ui #app:has(.ww-dock[data-kind="npc"]:not([hidden])) #depth {
+    top: auto;
+    bottom: max(4.6rem, calc(env(safe-area-inset-bottom) + 3.6rem));
+    left: 55%;
+    transform: translateX(-50%);
+  }
 }
 #app:has(.ww-dock:not([hidden])) #whisper {
   bottom: max(14rem, 32%);
@@ -332,12 +365,6 @@ body.touch-ui #app:has(.ww-dock:not([hidden])) #whisper {
 }
 #sea-help:hover, #skip-chute:hover { background: rgba(16, 63, 69, 0.6); }
 button:focus-visible { outline: 2px solid #f2e6b8; outline-offset: 5px; }
-.touch-btn { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px; width: 62px; height: 62px; border-width: 1px; background: rgba(8, 37, 43, 0.32); }
-.touch-btn small { font: 500 0.5rem/1.1 'Segoe UI', sans-serif; letter-spacing: 0.09em; }
-.touch-btn[hidden] { display: none; }
-.stick { width: 112px; height: 112px; border-width: 1px; background: rgba(8, 37, 43, 0.25); bottom: max(2rem, calc(env(safe-area-inset-bottom) + 1rem)); }
-.stick-knob { width: 44px; height: 44px; border-width: 1px; background: rgba(213, 234, 230, 0.4); }
-.touch-actions { bottom: max(2rem, calc(env(safe-area-inset-bottom) + 1rem)); }
 
 @media (max-width: 600px) {
   #depth { top: max(5rem, calc(env(safe-area-inset-top) + 4rem)); }

@@ -80,7 +80,7 @@ export interface Camp {
   notes: string[]
   /** Draw calls the camp adds over the bare fire pit it replaced (which was three). */
   draws: number
-  update(dt: number, t: number, weather: TribeWeather, eye?: THREE.Vector3): void
+  update(dt: number, t: number, weather: TribeWeather, eye?: THREE.Vector3, stoke?: number): void
   /** The flames as last drawn (the same numbers `flames.update` gets), for the fire's sound. */
   readonly fire: Readonly<CampFireState>
 }
@@ -99,7 +99,7 @@ export type CampFireState = {
 }
 
 /** The fire's light at full night, in candela (the cave's pool light is 39). */
-const FIRE_CANDELA = 56
+const FIRE_CANDELA = 30
 /** Beyond this the hearth does no work. */
 const FIRE_FAR = 250
 /** Roofs, platforms and the canoe are drawn out to here; the small things to NEAR. */
@@ -1104,6 +1104,15 @@ export function createCamp(o: CampOptions): Camp {
       coals.add(pole(inner.clone().lerp(outer, 0.1), tip, 0.058, 0.05, SIDES, (p, _n, c) => {
         c.copy(hash(p.x * 51 + p.z * 37 + i) > 0.35 ? EMBER_HOT : EMBER_DULL)
       }, true))
+      // Slivers of exposed heartwood glowing in splits along the black crust.
+      for (let j = 0; j < (rich ? 2 : 1); j++) {
+        const split = inner.clone().lerp(outer, 0.075)
+        const lean = (j === 0 ? -1 : 1) * (0.015 + hash(i * 7 + j) * 0.018)
+        split.addScaledVector(v3(-sa, 0, ca), lean)
+        split.y += Math.sqrt(0.056 ** 2 - lean ** 2)
+        const end = split.clone().addScaledVector(outer.clone().sub(inner), 0.13 + hash(i * 13 + j) * 0.16)
+        coals.add(pole(split, end, 0.011, 0.003, 3, EMBER_HOT))
+      }
     }
     // Kindling stood in a cone over the coals: what the flames climb
     for (let i = 0; i < (rich ? 6 : 4); i++) {
@@ -1733,7 +1742,15 @@ export function createCamp(o: CampOptions): Camp {
   /** The flames as last drawn, for the fire's sound. Read it, don't keep it. */
   const fireState: CampFireState = { burning: false, strength: 0, night: 0, storm: 0, flicker: 0.8 }
 
-  function update(_dt: number, t: number, weather: TribeWeather, eye?: THREE.Vector3) {
+  // A single stroke lifts sparks immediately. The wood catches a fraction
+  // later and keeps burning brighter after the staff has been withdrawn.
+  let disturbed = -Infinity
+  let engaged = false
+  function update(_dt: number, t: number, weather: TribeWeather, eye?: THREE.Vector3, stoke = 0) {
+    if (stoke > 0.25 && !engaged) {
+      disturbed = t
+      engaged = true
+    } else if (stoke < 0.05) engaged = false
     const d2 = eye ? eye.distanceToSquared(fire) : 0
     // Meshes come and go with distance. The light and the group that holds it never do.
     far.visible = d2 < FAR2
@@ -1748,19 +1765,24 @@ export function createCamp(o: CampOptions): Camp {
       return
     }
     const night = 1 - smooth(weather.daylight, 0.2, 0.65)
-    const wet = 1 - 0.5 * weather.storm
+    const age = Math.max(t - disturbed, 0)
+    const heat = smooth(age, 0, 0.48) * Math.exp(-0.63 * Math.max(0, age - 0.68))
+    // Rain can reach the stones through the smoke hole, but most of the
+    // downpour runs off the eaves. Even a daylight squall darkens the roof.
+    const wet = 1 - 0.24 * weather.storm
+    const shade = night + (1 - night) * (0.09 + 0.42 * weather.storm)
     const flicker =
       0.8 +
       0.1 * Math.sin(t * 7.3) +
       0.07 * Math.sin(t * 12.9 + 1.3) +
       0.05 * Math.sin(t * 23.1 + 0.4) +
       (Math.random() - 0.5) * 0.05
-    light.intensity = FIRE_CANDELA * night * wet * flicker
+    light.intensity = FIRE_CANDELA * (shade + (0.28 + 0.35 * shade) * heat) * wet * flicker
     // The light breathes with the flame: a little higher when it leaps
-    light.position.y = 0.66 + 0.1 * flicker
-    emberMat.emissiveIntensity = (1.1 + 1.5 * night) * wet * (0.75 + 0.25 * flicker)
-    flames.update(t, (0.7 + 0.3 * night) * wet, night, weather.storm, flicker)
-    fireState.strength = (0.7 + 0.3 * night) * wet
+    light.position.y = 0.73 + 0.1 * flicker + 0.09 * heat
+    emberMat.emissiveIntensity = (1.4 + 1.2 * night + 1.9 * heat) * wet * (0.75 + 0.25 * flicker)
+    fireState.strength = Math.min(1, (0.74 + 0.26 * night + heat * 0.32) * wet)
+    flames.update(t, fireState.strength, night, weather.storm, flicker, heat, Math.min(age, 2))
     fireState.night = night
     fireState.storm = weather.storm
     fireState.flicker = flicker

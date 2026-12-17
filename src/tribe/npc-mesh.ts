@@ -1,14 +1,17 @@
 import * as THREE from 'three'
 import { DETAIL_LAYER } from '../quality'
 import { skyFill } from '../skyfill'
+import { createHair } from './hair'
+import { createExpression } from './expression'
+import { createHandwork } from './handwork'
 import type { NpcId, NpcPose } from './types'
 
 /**
  * The three islanders as bodies: Kael, Tala and Oru.
  *
- * Each one is a single skinned mesh on a skeleton of 25 bones: hips, spine,
+ * Each one is a single skinned mesh on a skeleton of 27 bones: hips, spine,
  * chest, neck, head; shoulder, elbow, wrist and the fingers for each arm;
- * hip, knee and ankle for each leg; and six small ones in the face (an eye
+ * hip, knee, ankle and wrap for each leg; and six small ones in the face (an eye
  * each, the upper lids, the jaw, a brow each). The surface runs unbroken
  * through the elbows, wrists, knees, ankles, waist and neck, so a bent arm is
  * a bent arm and not two tubes meeting. Shoulders and hips are a rounded cap
@@ -682,6 +685,7 @@ const B = {
   hipL: 14, kneeL: 15, ankleL: 16,
   eyeR: 17, eyeL: 18, lids: 19, jaw: 20, browR: 21, browL: 22,
   fingersR: 23, fingersL: 24,
+  wrapR: 25, wrapL: 26,
 } as const
 
 const REF_HEIGHT = 1.75
@@ -1099,12 +1103,12 @@ const FULL: Detail = {
   low: false,
   arm: 8,
   leg: 9,
-  torso: 12,
+  torso: 20,
   cloth: 16,
   shaft: 6,
-  headHalf: [0, 9, 18, 27, 37, 48, 60, 74, 90, 108, 128, 152, 180],
-  eye: 8,
-  lid: 6,
+  headHalf: [0, 5, 10, 15, 20, 26, 32, 39, 48, 58, 70, 82, 96, 110, 128, 152, 180],
+  eye: 14,
+  lid: 10,
   hairT: [0, 0.1, 0.3, 0.55, 0.8, 1],
 }
 
@@ -1112,12 +1116,12 @@ const LOW: Detail = {
   low: true,
   arm: 6,
   leg: 7,
-  torso: 10,
+  torso: 16,
   cloth: 12,
   shaft: 5,
-  headHalf: [0, 10, 20, 31, 44, 60, 80, 104, 136, 180],
-  eye: 6,
-  lid: 4,
+  headHalf: [0, 7, 14, 21, 28, 36, 46, 60, 80, 104, 136, 180],
+  eye: 10,
+  lid: 8,
   hairT: [0, 0.12, 0.4, 0.75, 1],
 }
 
@@ -1162,7 +1166,9 @@ function torsoSecs(st: Style): Sec[] {
     [1.375, 0.183 * (0.4 + sh * 0.6), 0.108 + st.bust * 0.6, 0.1, 0],
     // The shoulder line runs out over the top of the arm, so the arm's cap reads as a deltoid and not a ball
     [1.43, 0.2 * sh, 0.094, 0.095, 0.004],
+    [1.447, 0.197 * sh, 0.086, 0.09, 0.005],
     [1.458, 0.187 * sh, 0.08, 0.084, 0.006],
+    [1.466, 0.169 * sh, 0.075, 0.08, 0.007],
     [1.476, 0.136 * sh, 0.068, 0.074, 0.008],
   ]
   for (const s of raw) {
@@ -1210,6 +1216,11 @@ function buildTorso(S: Sculpt, st: Style, q: Detail, secs: readonly Sec[]) {
     const chest = front > 0 ? st.muscle * bell((y - 1.335) / 0.05) : 0
     v.z -= 0.008 * chest * bell((Math.abs(v.x) - 0.085) / 0.055)
     let shade = 1 - 0.1 * chest * bell(v.x / 0.022)
+    const collar = smooth(0.15, 0.8, front) * bell((Math.abs(v.x) - 0.08) / 0.069)
+    const ridge = y - 1.441 - Math.abs(v.x) * 0.14
+    v.z -= 0.005 * collar * bell(ridge / 0.011)
+    shade *= 1 + collar * (0.05 * bell(ridge / 0.012) - 0.15 * bell((ridge - 0.017) / 0.011))
+    shade *= 1 - 0.18 * bell(v.x / 0.022) * bell((y - 1.45) / 0.017) * Math.max(0, front)
     // Under the arm, under the chest, down the middle of the belly, under the jaw
     shade *= 1 - 0.1 * smooth(0.75, 1, side) * bell((y - 1.36) / 0.07)
     shade *= 1 - 0.12 * st.muscle * bell((y - 1.275) / 0.022) * smooth(0.2, 0.7, front)
@@ -1237,9 +1248,11 @@ function buildArm(S: Sculpt, st: Style, q: Detail, i: number, fist: boolean) {
   const thick = g * (1 + 0.1 * st.muscle)
 
   const arm: number[][] = [
-    [0.047, 0, 0, 0, 0],
-    [0.031, 0.037, 0.038, 0.038, 0],
-    [0.0, 0.057, 0.056, 0.055, 0],
+    [0.034, 0, 0, 0, 0],
+    [0.03, 0.021, 0.023, 0.023, 0],
+    [0.022, 0.037, 0.038, 0.038, 0],
+    [0.005, 0.05, 0.05, 0.049, 0],
+    [-0.016, 0.057, 0.056, 0.055, 0],
     [-0.055, 0.055, 0.054, 0.052, 0],
     [-0.135, 0.049, 0.053, 0.049, -0.003],
     [-0.225, 0.042, 0.045, 0.043, -0.002],
@@ -1251,7 +1264,7 @@ function buildArm(S: Sculpt, st: Style, q: Detail, i: number, fist: boolean) {
     [-0.535, 0.028, 0.023, 0.023, 0],
     [-0.565, 0.026, 0.021, 0.021, 0],
   ]
-  if (q.low) arm.splice(3, 1)
+  if (q.low) arm.splice(5, 1)
   for (const a of arm) {
     const k = mix(thick, g, smooth(-0.44, -0.53, a[0]))
     a[1] *= k
@@ -1294,7 +1307,8 @@ function buildArm(S: Sculpt, st: Style, q: Detail, i: number, fist: boolean) {
         const back = Math.sin(a)
         // The point of the elbow is darker and drier
         skinAt(v, st, 1 - 0.1 * bell((y + 0.3) / 0.035) * Math.max(0, back))
-        if (y > -0.25) v.bone(shoulder)
+        if (y > -0.016) v.bones(shoulder, B.chest, 0.74 * smooth(-0.016, 0.034, y))
+        else if (y > -0.25) v.bone(shoulder)
         else if (y > -0.35) v.bones(shoulder, elbow, smooth(-0.25, -0.35, y))
         else if (y > -0.537) v.bone(elbow)
         else v.bones(elbow, wrist, smooth(-0.537, -0.585, y))
@@ -1536,7 +1550,7 @@ const HEAD_PROFILE: readonly Sec[] = [
   [0.2055, 0, 0, 0, 0.004],
 ]
 /** Rings the low-power head does without. */
-const HEAD_LOW_DROP: readonly number[] = [1, 6, 8, 14, 18]
+const HEAD_LOW_DROP: readonly number[] = [1, 14, 18]
 const HEAD_TOP = 0.2055
 
 const _prof = [0, 0, 0, 0, 0, 0]
@@ -1609,6 +1623,7 @@ function buildHead(S: Sculpt, st: Style, q: Detail) {
   const cols = phis.length - 1
   const ys = HEAD_PROFILE.map((s) => s[0]).filter((_, i) => !q.low || !HEAD_LOW_DROP.includes(i))
   const rows = ys.length - 1
+  const skullStart = S.nrm.length
 
   // —— the skull and the face cut into it ——
   S.surface(
@@ -1626,6 +1641,8 @@ function buildHead(S: Sculpt, st: Style, q: Detail) {
       }
       const ax = Math.abs(v.x)
       const front = Math.max(0, Math.cos(deg * DEG))
+      // Give the mouth room behind the lips, without moving their attachment line.
+      if (front > 0.7) v.z += 0.012 * smooth(0.029 * fc.lipW, 0.014, ax) * smooth(0.014, 0.004, Math.abs(y - 0.003))
       // Shade in the sockets and under the brow, under the jaw, in an old man's cheeks
       let shade = 1 - 0.22 * socketAt(ax, y) * front
       shade *= 1 - 0.1 * bell((y - 0.09) / 0.007) * bell((ax - EYE_X) / 0.03) * smooth(0.3, 0.8, front)
@@ -1661,7 +1678,7 @@ function buildHead(S: Sculpt, st: Style, q: Detail) {
     /** The ball draws in a little toward its rim, which the lids always cover. */
     const rim = q.low ? [1, 1, 0.985, 0.92] : [1, 1, 1, 0.98, 0.92]
     // The ball's rim must stay inside the eye's cell of the atlas
-    const k = 0.53
+    const k = 0.455
     S.surface(
       polar.length - 1,
       q.eye,
@@ -1673,7 +1690,7 @@ function buildHead(S: Sculpt, st: Style, q: Detail) {
         const rad = re * rim[r]
         v.at(ex + rad * dx, EYE_Y + rad * dy, EYE_Z - rad * Math.cos(pa))
         // The lid's own shadow across the top of the eye
-        v.grey(0.88 - 0.18 * Math.max(0, dy))
+        v.grey(0.84 - 0.36 * Math.max(0, dy) - 0.27 * dx * dx)
         v.tex((CELL / 2 + dx * k * CELL) / ATLAS_W, (ROW.eye.y + CELL / 2 - dy * k * CELL) / ATLAS_H)
         v.bone(i === 0 ? B.eyeR : B.eyeL)
       },
@@ -1682,7 +1699,7 @@ function buildHead(S: Sculpt, st: Style, q: Detail) {
     // Lids are slices of a slightly larger ball, hinged on the line through
     // the eye's two corners, so the open eye is an almond and a blink is one turn
     const seg = q.lid
-    const corner = 52 * DEG
+    const corner = 54 * DEG
     const lid = (u: number, th: number, rad: number, v: Vert) => {
       const al = u * corner
       v.at(ex + rad * Math.sin(al), EYE_Y + rad * Math.cos(al) * Math.sin(th), EYE_Z - rad * Math.cos(al) * Math.cos(th))
@@ -1692,63 +1709,121 @@ function buildHead(S: Sculpt, st: Style, q: Detail) {
       seg,
       (r, c, v) => {
         const u = (c / seg) * 2 - 1
-        const margin = fc.lidOpen * (1 - u * u) ** 0.6
+        const margin = fc.lidOpen * (1 - u * u) ** 0.7 + 3 * u * s
         const th = r === 0 ? margin : r === 1 ? margin + 7 : r === 2 ? margin + 32 : r === 3 ? 82 : 132
         lid(u, th * DEG, rl + (r === 0 ? 0.0008 : 0), v)
         // The lash line, then the lid
-        if (r === 0) v.rgb(st.brow, 0.5)
+        if (r === 0) v.rgb(st.brow, 0.24)
         else skinAt(v, st, r === 1 ? 0.78 : 0.88)
         v.bone(B.lids)
       },
       { ...O, inside },
     )
+    // The lower lid flows out into the cheek. Its outer edge is embedded
+    // in the socket, so the side of the eyeball never ends in a hard step.
+    const underEye = S.nrm.length
     S.surface(
-      3,
+      4,
       seg,
       (r, c, v) => {
         const u = (c / seg) * 2 - 1
-        const margin = -fc.lidOpen * 1.3 * (1 - u * u) ** 0.6
-        lid(u, (r === 0 ? margin : r === 1 ? margin - 26 : r === 2 ? -72 : -128) * DEG, rl, v)
-        skinAt(v, st, r === 0 ? 0.8 : 0.97, r === 0 ? 0.5 : 0.1)
+        const margin = -fc.lidOpen * 1.11 * (1 - u * u) ** 0.75 + 3 * u * s
+        lid(u, margin * DEG, rl, v)
+        const spread = [0, 0.001, 0.003, 0.006, 0.009][r]
+        const x = v.x + u * spread
+        const y = v.y - [0, 0.0015, 0.0043, 0.009, 0.015][r] * (1 - 0.25 * u * u)
+        facePoint(fc, x, y, p)
+        const z = mix(v.z, p.z + 0.002, [0, 0.03, 0.24, 0.66, 1][r])
+        v.at(x, y, z)
+        skinAt(v, st, [0.53, 0.97, 0.92, 0.92, 1][r], r < 2 ? 0.7 : 0.25)
         v.bone(B.head)
       },
-      { ...O, inside },
+      { ...O, inside: skullMid },
     )
+    // Soften the crease into the cheeks, especially at the outer canthus.
+    for (let k = underEye; k < S.nrm.length; k += 3) {
+      const f = smooth(EYE_Y - 0.001, EYE_Y - 0.011, (S.pos[k + 1] - Y_HEAD) / O.sy)
+      p.set(S.pos[k] * 8, 0.12, -1).normalize()
+      p.lerp(new THREE.Vector3().fromArray(S.nrm, k), 0.55 - 0.45 * f).normalize().toArray(S.nrm, k)
+    }
   }
 
   // —— nose ——
-  /** [y, half width, how far the ridge stands off the face] */
+  // Millimetres: height, half width, then projection from the septum out to
+  // the cheek. The second peak near the base makes the wing of each nostril.
   const nose = [
-    [0.09, 0.0065, 0.0005],
-    [0.066, 0.0105 * fc.noseW, 0.0065 * fc.bridge],
-    [0.045, 0.014 * fc.noseW, 0.0155 * fc.noseL * (0.7 + 0.3 * fc.bridge)],
-    [0.033, 0.0178 * fc.noseW, 0.0205 * fc.noseL],
-    [0.025, 0.0195 * fc.noseW, 0.016 * fc.noseL],
-    [0.019, 0.011 * fc.noseW, 0.004],
+    [98,  9, -0.5, -0.5, -0.5, -0.5, -0.5, -0.5, -0.5],
+    [88, 10,  1.3,  1.2,  0.9,  0.5,  0.2, -0.3, -1.0],
+    [78, 11,  3.6,  3.3,  2.5,  1.6,  0.7,  0.1, -1.2],
+    [68, 14,  6.6,  6.0,  4.6,  2.6,  0.9,  0.1, -1.2],
+    [52, 16, 12.8, 11.7,  8.6,  4.7,  1.7,  0.3, -1.2],
+    [42, 17, 17.5, 16.7, 13.0,  7.3,  3.2,  1.3, -0.7],
+    [36, 19, 21.0, 20.2, 16.8, 11.0,  7.4,  4.0, -0.8],
+    [31, 20, 21.4, 20.4, 16.6, 11.4, 11.9,  8.5, -0.8],
+    [27, 20, 18.0, 16.7, 12.8, 10.7, 12.0,  8.4, -0.8],
+    [24, 19, 13.0, 11.0,  8.0,  7.5,  9.8,  5.5, -0.8],
+    [21, 17,  5.5,  4.2,  2.0,  1.5,  2.5,  0.8, -0.8],
+    [18, 12, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0, -1.0],
   ]
-  const across = [-1, -0.55, 0, 0.55, 1]
+  const across = q.low ? [-6, -5, -4, -3, -2, 0, 2, 3, 4, 5, 6] : [-6, -5, -4, -3, -2, -1, 0, 1, 2, 3, 4, 5, 6]
+  const tipLift = 4.5 * (1 - fc.bridge) - 2.8 * fc.age
+  const noseStart = S.nrm.length
   S.surface(
     nose.length - 1,
     across.length - 1,
     (r, c, v) => {
-      const [y, hw, off] = nose[r]
-      const t = across[c]
-      const x = t * hw
+      const [h, width] = nose[r]
+      const j = Math.abs(across[c])
+      const u = across[c] / 6
+      const tip = bell((h - 32) / 10) * (1 - u * u)
+      const nostril = bell((h - 24.8) / 2.4) * bell((j - 2.75) / 1.05)
+      const lift = tipLift * tip + 2.6 * smooth(0.5, 3, j) * smooth(32, 19, h) + 1.4 * nostril
+      const depth = mix(fc.bridge, fc.noseL, smooth(68, 36, h))
+      const x = u * width * fc.noseW * 0.001
+      const y = (h + lift) * 0.001
       facePoint(fc, x, y, p)
-      const edge = Math.abs(t) === 1
-      v.at(x, y, p.z - off * (1 - Math.abs(t) ** 1.7) + (edge ? 0.0015 : 0))
-      // Nostrils: the underside, either side of the middle
-      const nostril = r === 5 && !edge && t !== 0
-      skinAt(v, st, nostril ? 0.34 : r === 5 ? 0.78 : 1, r >= 2 && r <= 4 ? 0.45 : 0.15)
+      v.at(x, y, p.z - nose[r][j + 2] * depth * 0.001)
+      const shade = 1 - 0.82 * nostril - 0.22 * socketAt(Math.abs(x), y)
+      skinAt(v, st, shade, 0.12 + 0.34 * tip)
       v.bone(B.head)
     },
     { ...O, inside: inBody(0, 0.05, -0.075) },
   )
+  // Where the bridge meets the face, blend to the colour and normal of
+  // the surrounding skull grid. Its spacing differs on the phone.
+  const stride = phis.length * 3
+  for (let k = noseStart; k < S.nrm.length; k += 3) {
+    const i = (k - noseStart) / 3
+    const section = nose[Math.floor(i / across.length)]
+    const off = section[2 + Math.abs(across[i % across.length])]
+    const fade = 4 + 3 * smooth(68, 88, section[0]) + 5 * smooth(24, 21, section[0])
+    const blend = smooth(fade, 0.2, off)
+    if (!blend) continue
+    const y = (S.pos[k + 1] - O.oy) / O.sy
+    const r = ys.findIndex((h) => h >= y)
+    const dy = (y - ys[r - 1]) / (ys[r] - ys[r - 1])
+    const step = S.pos[k] < 0 ? -3 : 3
+    let a = skullStart + (r - 1) * stride + 3 * cols / 2
+    const xAt = (j: number) => mix(S.pos[j], S.pos[j + stride], dy)
+    while (Math.abs(xAt(a + step)) < Math.abs(S.pos[k])) a += step
+    const dx = (S.pos[k] - xAt(a)) / (xAt(a + step) - xAt(a))
+    for (const arr of [S.col, S.nrm]) {
+      for (let d = 0; d < 3; d++) {
+        const lo = a + d, hi = lo + stride
+        const val = mix(mix(arr[lo], arr[lo + step], dx), mix(arr[hi], arr[hi + step], dx), dy)
+        arr[k + d] = mix(arr[k + d], val, blend)
+      }
+    }
+    p.fromArray(S.nrm, k).normalize().toArray(S.nrm, k)
+  }
 
   // —— mouth: two lips with the dark between them, and teeth for a laugh ——
   const my = 0.004
   const hwm = 0.0245 * fc.lipW
-  const us = q.low ? [-1, -0.5, 0, 0.5, 1] : [-1, -0.66, -0.33, 0, 0.33, 0.66, 1]
+  const us = q.low ? [-1, -0.8, -0.55, -0.26, 0, 0.26, 0.55, 0.8, 1]
+    : [-1, -0.9, -0.75, -0.57, -0.39, -0.21, 0, 0.21, 0.39, 0.57, 0.75, 0.9, 1]
+  const lowerWeight = (u: number) => 0.86 * (1 - u * u) ** 0.65
+  const lipLine = (u: number) => my + fc.smile * 0.0035 * u * u - 0.0008 * bell(u / 0.22)
   const full = fc.lipFull
   for (const upper of [true, false]) {
     S.surface(
@@ -1758,7 +1833,7 @@ function buildHead(S: Sculpt, st: Style, q: Detail) {
         const u = us[c]
         const x = u * hwm
         const e = 1 - u * u
-        const cy = my + fc.smile * 0.0035 * u * u
+        const cy = lipLine(u)
         let y: number
         let out: number
         if (upper) {
@@ -1770,11 +1845,11 @@ function buildHead(S: Sculpt, st: Style, q: Detail) {
             out = 0.0005 + 0.0042 * full * e ** 0.5
           } else {
             y = cy
-            out = -0.0015
+            out = 0.0006
           }
         } else if (r === 0) {
-          y = cy - 0.0004
-          out = -0.0015
+          y = cy
+          out = 0.0006
         } else if (r === 1) {
           y = cy - full * 0.0045 * e ** 0.6
           out = 0.0005 + 0.0052 * full * e ** 0.5
@@ -1784,42 +1859,36 @@ function buildHead(S: Sculpt, st: Style, q: Detail) {
         }
         if (e === 0) {
           y = cy
-          out = 0
+          out = 0.0006
         }
         facePoint(fc, x, y, p)
         v.at(x, y, p.z - out)
         // The upper lip faces down and sits darker; the lower catches the light
         v.rgb(st.lip, upper ? (r === 2 ? 0.55 : 0.86) : r === 0 ? 0.55 : r === 1 ? 1.1 : 0.94)
         if (upper) v.bone(B.head)
-        else v.bones(B.head, B.jaw, 0.9 * (1 - 0.45 * u * u))
+        else v.bones(B.head, B.jaw, lowerWeight(u))
       },
       { ...O, inside: inBody(0, my, -0.06) },
     )
   }
-  facePoint(fc, 0, my, p)
-  const mz = p.z
+  // Stitch the inside directly to both lip edges. The thin enamel band
+  // disappears as the jaw closes and the corners stay pinned together.
+  const inner = [0, 0.1, 0.25, 0.29, 0.7, 1]
+  const mouthColors = [col('#462321'), col('#bda68b'), col('#d3bfa9'), col('#341919'), col('#301418'), col('#673330')]
   S.surface(
-    1,
-    1,
+    inner.length - 1,
+    us.length - 1,
     (r, c, v) => {
-      v.at((c * 2 - 1) * hwm * 0.82, r === 0 ? my + 0.007 : my - 0.014, mz + 0.0078)
-      v.r = 0.07
-      v.g = 0.03
-      v.b = 0.03
-      if (r === 0) v.bone(B.head)
-      else v.bones(B.head, B.jaw, 0.9)
-    },
-    { ...O, inside: inBody(0, my, -0.04) },
-  )
-  S.surface(
-    1,
-    2,
-    (r, c, v) => {
-      v.at((c - 1) * hwm * 0.62, r === 0 ? my + 0.004 : my - 0.0035, mz + 0.0048 + Math.abs(c - 1) * 0.003)
-      v.r = 0.72
-      v.g = 0.68
-      v.b = 0.6
-      v.bone(B.head)
+      const u = us[c]
+      const t = inner[r]
+      const x = hwm * u
+      const y = lipLine(u)
+      facePoint(fc, x, y, p)
+      // Leave a microscopic separation so Sculpt retains the triangles
+      // before the jaw opens, without any enamel showing at rest.
+      v.at(x, y - t * 0.000014, p.z - 0.0006 + Math.sin(Math.PI * t) * 0.0015 * (1 - u * u))
+      v.rgb(mouthColors[r], 1 - 0.97 * smooth(0.4, 0.8, Math.abs(u)))
+      v.bones(B.head, B.jaw, lowerWeight(u) * t)
     },
     { ...O, inside: inBody(0, my, -0.04) },
   )
@@ -1852,28 +1921,32 @@ function buildHead(S: Sculpt, st: Style, q: Detail) {
     headPoint(fc, s * 97 * DEG, 0.05, p)
     const cx = p.x - s * 0.003
     const cz = p.z + 0.004
-    const n = q.low ? 6 : 8
-    /** [size, stand-off, shade] from where it joins the head, over the rim, into the hollow */
+    const n = q.low ? 10 : 14
+    // Radius, stand-off in mm, shade. Roll over the rim and the inner
+    // cartilage, then tuck the bowl forward of centre.
     const rings = [
-      [0.6, 0, 0.95],
-      [1, 1, 1],
-      [0.55, 0.7, 0.68],
-      [0, 0.45, 0.5],
+      [0.72, -3, 0.8],
+      [1, 7, 1],
+      [0.86, 11, 1.02],
+      [0.67, 6, 0.66],
+      [0.45, 9, 0.95],
+      [0, 4.5, 0.43],
     ]
     S.surface(
-      3,
+      rings.length - 1,
       n,
       (r, c, v) => {
-        const [k, outK, shade] = rings[r]
-        // Half a step round, so the top of the ear is an edge and not a point
-        const qa = ((c + 0.5) / n) * TAU
-        const up = Math.sin(qa)
-        const back = Math.cos(qa)
-        const out = (0.0075 + 0.0055 * back) * outK * fc.ear
-        // The lobe is narrower than the top, and the whole ear leans back a little
-        const wide = 0.0155 * (1 + 0.18 * up)
-        v.at(cx + s * out, 0.052 + 0.029 * fc.ear * up * k, cz + (wide * back * k + 0.005 * outK + 0.004 * up * k) * fc.ear)
-        skinAt(v, st, shade, 0.35)
+        const [k, reach, shade] = rings[r]
+        const qa = (c / n) * TAU
+        const up = Math.sin(qa) * k
+        const back = Math.cos(qa) * k
+        const lobe = smooth(-0.4, -0.92, up)
+        const tragus = smooth(-0.3, -0.85, back) * bell((up + 0.1) / 0.25)
+        const out = (reach + 6 * back + up + 2 * lobe + 3 * tragus) * 0.001 * fc.ear
+        const wide = 0.0155 * (1 + 0.28 * up - 0.13 * lobe)
+        const z = wide * back + 0.006 * up + 0.004 * k + 0.004 * tragus
+        v.at(cx + s * out, 0.052 + (0.029 * up - 0.003 * (1 - k)) * fc.ear, cz + z * fc.ear)
+        skinAt(v, st, shade, 0.25 + 0.25 * lobe)
         v.bone(B.head)
       },
       { ...O, inside: inBody(cx + s * 0.004, 0.052, cz + 0.003) },
@@ -1995,7 +2068,8 @@ function buildWrap(
   torso: readonly Sec[],
   o: { row: RowName; tiles: number; flare: number; fold: number },
 ) {
-  const sides = q.cloth
+  // Extra folds keep the longer bark-cloth skirt clear of a bent knee.
+  const sides = q.cloth + (o.row === 'tapaO' ? 8 : 0)
   const top = STAND_HIPS + 0.085
   const hemY = STAND_HIPS + st.wrapHem
   const n = q.low ? 4 : 6
@@ -2036,9 +2110,13 @@ function buildWrap(
     } else {
       // The front goes with the thighs; the back mostly stays with the hips,
       // or sitting down would lift it off the seat
-      const kk = 0.92 * smooth(0.955, Math.max(hemY, 0.79), v.y) * mix(1, 0.25, smooth(-0.03, 0.06, v.z))
+      // A little slack between the thighs. Otherwise, when both knees
+      // turn out, they rotate the centre of the hem up over the belt.
+      const lateral = Math.abs(v.x)
+      const carry = 0.76 + 0.235 * smooth(0, 0.072, lateral) - 0.16 * smooth(0.13, 0.22, lateral)
+      const kk = carry * smooth(0.97, 0.866, v.y) * mix(1, 0.25, smooth(-0.03, 0.06, v.z))
       const right = clamp(0.5 + v.x / 0.14, 0, 1)
-      v.bones3(B.hips, 1 - kk, B.hipR, kk * right, B.hipL, kk * (1 - right))
+      v.bones3(B.hips, 1 - kk, B.wrapR, kk * right, B.wrapL, kk * (1 - right))
     }
   })
 }
@@ -2087,17 +2165,19 @@ function buildBand(
 }
 
 /** A cord lying on the neck and chest, dipping at the front to whatever hangs from it. */
-function buildNeckCord(S: Sculpt, q: Detail, torso: readonly Sec[], yBack: number, yFront: number, tint: THREE.Color) {
-  const n = q.low ? 10 : 14
+function buildNeckCord(S: Sculpt, q: Detail, torso: readonly Sec[], yFront: number, tint: THREE.Color) {
+  const n = q.low ? 24 : 32
   S.surface(1, n, (r, c, v) => {
     const a = (c / n) * TAU
-    const front = (1 - Math.sin(a)) / 2
-    const y = mix(yBack, yFront, front ** 1.7) + (r === 0 ? 0.0035 : -0.0035)
+    const front = Math.max(0, -Math.sin(a))
+    const y = mix(1.493, yFront, front ** 1.8) + (r === 0 ? 0.0026 : -0.0026)
     secAt(torso, y, _sec)
-    _sec[1] += 0.004
-    _sec[2] += 0.004
-    _sec[3] += 0.004
-    ringAt(_sec, a, v, TRUNK_SQUARE)
+    if (front > 0.001) {
+      const x = 0.083 * Math.cos(a)
+      v.at(x, y, torsoFront(torso, x, y) - 0.0085)
+    } else {
+      v.at((_sec[1] + 0.005) * Math.cos(a), y, _sec[4] + (_sec[3] + 0.006) * Math.sin(a))
+    }
     v.rgb(tint)
     v.tex((c / n) * 3, tv('cord', r === 0 ? 0.2 : 0.8))
     torsoWeights(v, y)
@@ -2139,19 +2219,61 @@ function dressKael(S: Sculpt, st: Style, q: Detail, torso: readonly Sec[], scale
   const sennit = col('#b39a68')
   buildBelt(S, q, torso, STAND_HIPS + 0.066, sennit, 2)
 
+  // A plaited sling. Follow the ribs up the front, over the left shoulder
+  // and back down to the same point on the belt. The binding turns into
+  // the body at both selvages, so the edge still reads from the side.
+  const rust = col('#d54b26')
+  const flax = col('#ecc576')
+  const hide = col('#63351f')
+  const path = [1.011, 1.034, 1.065, 1.106, 1.16, 1.215, 1.27, 1.325, 1.375, 1.43, 1.447, 1.458, 1.466, 1.476]
+  const half = path.length
+  const centre = (y: number) => Math.max(-0.118, 0.111 - 0.56 * (y - 1.011))
+  const slingDepth = (x: number, y: number, back: boolean) => {
+    secAt(torso, y, _sec)
+    const k = Math.min(1, Math.abs(x) / _sec[1])
+    const curve = (1 - k ** TRUNK_SQUARE) ** (1 / TRUNK_SQUARE)
+    const lift = 0.005 + 0.008 * smooth(1.06, 1.03, y) + 0.007 * bell((y - 1.457) / 0.016)
+    const chest = 0.009 * bell((y - 1.335) / 0.05)
+    return _sec[4] + (back ? _sec[3] * curve + lift : -_sec[2] * curve - lift - chest)
+  }
+  const across = [-1, -0.9, -0.72, -0.62, 0.62, 0.72, 0.9, 1]
+  S.surface(half * 2, across.length - 1, (r, c, v) => {
+    const t = across[c]
+    const edge = Math.abs(t) === 1
+    const y = path[Math.min(r, half * 2 - r, half - 1)]
+    const x = centre(y) + 0.031 * t
+    const back = r > half
+    if (r === half) v.at(x, 1.493 + t * 0.007 - (edge ? 0.006 : 0), 0.008)
+    else v.at(x, y + 0.005 * smooth(1.458, 1.476, y), slingDepth(x, y, back) + (edge ? (back ? -0.009 : 0.009) : 0))
+    v.rgb(edge ? hide : Math.abs(t) > 0.7 ? flax : rust, edge ? 1 : 2.1)
+    v.tex(r / (half - 1), tv('cord', (t + 1) / 2))
+    torsoWeights(v, v.y)
+  }, { inside: [0, 1.26, 0] })
+
   for (let i = 0; i < 2; i++) {
     const s = SIDES[i]
-    const o = { ox: s * SHOULDER_X * st.shoulders, oy: Y_SHOULDER, oz: SHOULDER_Z }
-    buildBand(S, q.arm, o, -0.118, 0.016, 0.05 * st.girth, 0.05 * st.girth, i === 0 ? B.shoulderR : B.shoulderL, (c, r, v) => {
-      v.rgb(sennit, 0.95)
+    const o = { ox: s * SHOULDER_X * st.shoulders, oy: Y_SHOULDER, oz: SHOULDER_Z - 0.003 }
+    buildBand(S, q.arm, o, -0.118, 0.016, 0.055 * st.girth, 0.058 * st.girth, i === 0 ? B.shoulderR : B.shoulderL, (c, r, v) => {
+      v.rgb(r === 1 ? flax : hide, 1.6)
       v.tex((c / q.arm) * 0.5, tv('cord', r / 2))
     })
   }
 
   // The crescent: pearl shell, horns up, on a cord
-  buildNeckCord(S, q, torso, 1.474, 1.392, col('#6d5a3c'))
+  buildNeckCord(S, q, torso, 1.375, col('#6d5a3c'))
   const pearl = col('#efe6d0')
   const blush = col('#d9c2b4')
+  // Three little shell chevrons stitched across the sling.
+  for (const cy of [1.226, 1.247, 1.268]) {
+    S.surface(1, 2, (r, c, v) => {
+      const t = c - 1
+      const y = cy + r * 0.009 + Math.abs(t) * 0.011 + t * 0.009
+      const x = centre(y) + t * 0.022
+      v.at(x, y, slingDepth(x, y, false) - 0.002)
+      v.rgb(r ? pearl : blush)
+      torsoWeights(v, y)
+    }, { inside: [0, cy, 0] })
+  }
   const steps = q.low ? 5 : 7
   S.surface(
     2,
@@ -2209,8 +2331,12 @@ function dressKael(S: Sculpt, st: Style, q: Detail, torso: readonly Sec[], scale
   const cord = col('#c0a877')
   for (const [from, to, rad] of [[-0.075, 0.075, 0.0185], [base - 0.068, base - 0.01, 0.0195]]) {
     buildShaft(S, q.shaft, o, bone, [[from, rad - 0.002], [from + 0.006, rad], [to - 0.006, rad], [to, rad - 0.002]], 'cord', (_a, _r, v) => {
-      v.rgb(cord)
+      if (from > 0) v.rgb(rust, 2.6)
+      else v.rgb(cord)
     })
+  }
+  for (const a of [base - 0.065, base - 0.023]) {
+    buildShaft(S, q.shaft, o, bone, [[a, 0.019], [a + 0.005, 0.021], [a + 0.011, 0.019]], 'cord', (_a, _r, v) => v.rgb(flax, 3))
   }
 }
 
@@ -2222,6 +2348,34 @@ function dressTala(S: Sculpt, brass: Sculpt, st: Style, q: Detail, torso: readon
   const [hx, hy, hz] = st.headScale
   buildWrap(S, st, q, torso, { row: 'weaveT', tiles: 2, flare: 0.05, fold: 5.6 })
   buildBelt(S, q, torso, STAND_HIPS + 0.068, col('#d9c79a'), 2)
+
+  // Indigo-dyed cloth gathered beneath the hip cord. It sweeps upward
+  // toward the net bag, with a sun-bleached lip along the rolled fold.
+  const lagoon = col('#199c9a')
+  const deep = col('#124d58')
+  const foam = col('#9ce9d5')
+  const shell = col('#eee4cf')
+  const folds = [
+    [0, 0.013, deep], [0.12, 0.02, lagoon], [0.46, 0.024, lagoon],
+    [0.65, 0.022, deep], [0.88, 0.025, foam], [1, 0.012, deep],
+  ] as const
+  S.surface(folds.length - 1, q.cloth, (r, c, v) => {
+    const a = (c / q.cloth) * TAU
+    const [down, grow, colour] = folds[r]
+    const drop = 0.054 - 0.026 * Math.cos(a) - 0.006 * Math.cos(2 * a)
+    const y = 1.013 - down * drop
+    secAt(torso, Math.max(0.955, y), _sec)
+    _sec[0] = y
+    // The wrap flares over her thighs and doubles back beside the bag.
+    _sec[1] += grow + 0.019 * smooth(1.01, 0.957, y)
+    _sec[2] += grow
+    _sec[3] += grow
+    ringAt(_sec, a, v, 2.2)
+    v.rgb(colour, 1.7)
+    v.b *= 2.3
+    v.tex(c / q.cloth, tv('weaveT', 0.12 + 0.15 * down))
+    torsoWeights(v, y)
+  })
 
   // Net bag on the right hip, hanging from the belt
   /** [y from the hips, radius across, radius front to back] */
@@ -2256,7 +2410,7 @@ function dressTala(S: Sculpt, brass: Sculpt, st: Style, q: Detail, torso: readon
     const y = ys[r]
     const edge = r === 0 || r === ys.length - 1
     secAt(torso, y, _sec)
-    const grow = edge ? -0.002 : 0.007
+    const grow = edge ? -0.002 : 0.01
     _sec[1] += grow
     _sec[2] += grow
     _sec[3] += grow
@@ -2266,15 +2420,28 @@ function dressTala(S: Sculpt, brass: Sculpt, st: Style, q: Detail, torso: readon
     torsoWeights(v, y)
   })
 
+  // A rolled edge matching the sash.
+  S.surface(2, q.cloth, (r, c, v) => {
+    const y = 1.278 + (r - 1) * 0.01
+    secAt(torso, y, _sec)
+    const grow = r === 1 ? 0.014 : 0.006
+    _sec[1] += grow
+    _sec[2] += grow
+    _sec[3] += grow
+    ringAt(_sec, (c / q.cloth) * TAU, v, TRUNK_SQUARE)
+    v.rgb(r === 1 ? lagoon : deep)
+    torsoWeights(v, y)
+  })
+
   // A cord round the neck, and the tag from the coaster on her breastbone
-  buildNeckCord(S, q, torso, 1.474, 1.418, col('#7d6744'))
+  buildNeckCord(S, q, torso, 1.418, col('#7d6744'))
   brass.surface(
     1,
     1,
     (r, c, v) => {
       const x = (c * 2 - 1) * 0.014
       const y = 1.418 - r * 0.036
-      v.at(x, y, torsoFront(torso, x, y) - 0.007)
+      v.at(x, y, torsoFront(torso, x, y) - 0.013)
       v.r = 0.66
       v.g = 0.5
       v.b = 0.26
@@ -2289,11 +2456,27 @@ function dressTala(S: Sculpt, brass: Sculpt, st: Style, q: Detail, torso: readon
     { inside: [0, 1.4, 0] },
   )
 
-  // A bracelet of white shell on the left wrist
-  const shell = col('#eee4cf')
+  // A drop of sea glass in a shell setting, suspended from the brass.
+  const facets = q.low ? 8 : 12
+  S.surface(3, facets, (r, c, v) => {
+    const a = (c / facets) * TAU
+    const radius = [0.021, 0.018, 0.015, 0][r]
+    const x = Math.cos(a) * radius * (1 - 0.35 * Math.sin(a))
+    const y = 1.361 + Math.sin(a) * radius * 1.25
+    const z = torsoFront(torso, x, y) - [0.01, 0.017, 0.018, 0.026][r]
+    v.at(x, y, z)
+    v.rgb([deep, shell, deep, lagoon][r])
+    if (r === 2 && c === 1) v.rgb(foam)
+    v.bone(B.chest)
+  }, { inside: [0, 1.36, 0] })
+
+  // White shell and matching sea glass stacked on the left wrist.
   const o = { ox: -SHOULDER_X * st.shoulders, oy: Y_SHOULDER, oz: SHOULDER_Z }
   buildBand(S, q.arm, o, -0.522, 0.009, 0.029 * st.girth, 0.025 * st.girth, B.elbowL, (c, _r, v) => {
     v.rgb(shell, c % 2 === 0 ? 1 : 0.72)
+  })
+  buildBand(S, q.arm, o, -0.499, 0.012, 0.032 * st.girth, 0.029 * st.girth, B.elbowL, (c, r, v) => {
+    v.rgb(r === 1 ? (c % 2 ? lagoon : foam) : deep)
   })
 
   // Hair tied up in a knot at the back of the crown
@@ -2419,12 +2602,16 @@ function dressOru(S: Sculpt, st: Style, q: Detail, torso: readonly Sec[], scale:
     [1.502, 0.07, 0.06, 0.066, 0.012],
     [1.49, 0.115, 0.072, 0.078, 0.01],
     [1.476, X + 0.036, 0.088, 0.09, 0.008],
-    [1.452, X + R + 0.004, 0.102, 0.1, 0.006],
-    [1.418, X + R + 0.012, 0.114, 0.109, 0.005],
-    [1.368, X + R + 0.018, 0.122, 0.115, 0.004],
-    [1.315, X + R + 0.018, 0.127, 0.119, 0.004],
+    [1.452, X + R + 0.004, 0.106, 0.102, 0.006],
+    [1.418, X + R + 0.012, 0.124, 0.114, 0.005],
+    [1.368, X + R + 0.018, 0.132, 0.12, 0.004],
+    [1.315, X + R + 0.018, 0.137, 0.124, 0.004],
   ]
   const n = secs.length - 1
+  const mantleWeights = (v: Vert) => {
+    const arm = smooth(0.13, 0.214, Math.abs(v.x)) * smooth(1.5, 1.45, v.y)
+    v.bones(B.chest, v.x > 0 ? B.shoulderR : B.shoulderL, arm)
+  }
   S.surface(n + 2, sides, (r, c, v) => {
     const s = secs[Math.min(r, n)]
     ringAt(s, (c / sides) * TAU, v, 2.6)
@@ -2439,9 +2626,30 @@ function dressOru(S: Sculpt, st: Style, q: Detail, torso: readonly Sec[], scale:
       v.grey(0.32)
       v.tex((c / sides) * 2, tv('mantle', 0.02))
     }
-    const arm = smooth(0.11, 0.2, Math.abs(v.x)) * smooth(1.5, 1.45, v.y)
-    v.bones(B.chest, v.x > 0 ? B.shoulderR : B.shoulderL, arm)
+    mantleWeights(v)
   })
+
+  // Folded, madder-red tabs knotted through the lower edge of the mantle.
+  // The top of each tab shares both the cut and the weights of one full
+  // panel, keeping it attached even as the wearer raises both arms.
+  const madder = col('#a8321d')
+  const amber = col('#eda64b')
+  const shell = col('#f1ddb6')
+  const binding = col('#522b1c')
+  for (let i = 0; i < sides; i++) {
+    const a = ((i + 0.5) / sides) * TAU
+    const drop = 0.02 + 0.052 * Math.max(0, -Math.sin(a)) ** 6
+    S.surface(4, 1, (r, c, v) => {
+      const w = r === 4 ? 0 : r === 3 ? 0.58 : r === 2 ? 0.85 : 1
+      ringAt(secs[n], a + ((2 * c - 1) * w * Math.PI) / sides, v, 2.6)
+      const out = r === 0 ? 0 : r === 1 ? 0.005 : 0.003
+      v.x += Math.cos(a) * out
+      v.z += Math.sin(a) * out
+      v.y -= [0, 0.005, drop * 0.45, drop * 0.73, drop][r]
+      v.rgb([binding, amber, madder, madder, shell][r], r === 2 ? 1.18 : 0.8)
+      mantleWeights(v)
+    }, { inside: [0, 1.29, 0] })
+  }
 
   // A bracelet of red seeds on the free wrist
   const seed = col('#84401f')
@@ -2472,23 +2680,39 @@ function dressOru(S: Sculpt, st: Style, q: Detail, torso: readonly Sec[], scale:
       [0, 0.017],
       [k - 0.06, 0.016],
       [k - 0.01, 0.019],
-      [k + 0.02, 0.024],
-      [k + 0.07, 0.034],
-      [k + 0.1, 0.027],
-      [k + 0.14, 0.035],
-      [k + 0.18, 0.022],
+      [k + 0.012, 0.017],
+      [k + 0.03, 0.035],
+      [k + 0.042, 0.037],
+      [k + 0.05, 0.023],
+      [k + 0.068, 0.02],
+      [k + 0.08, 0.036],
+      [k + 0.12, 0.045],
+      [k + 0.148, 0.039],
+      [k + 0.175, 0.02],
+      [k + 0.183, 0.024],
       [tip, 0],
     ],
     'wood',
     (along, ring, v) => {
       // The carved head: dark in the cuts, pale on the ridges
-      if (along > k) v.rgb(ring % 2 === 0 ? dark : pale)
-      else v.rgb(wood)
+      if (along <= k) v.rgb(wood)
+      else if (along > k + 0.07 && along < k + 0.16) v.rgb(ring % 2 ? dark : wood)
+      else v.rgb(ring % 2 === 0 ? dark : pale)
     },
   )
   buildShaft(S, q.shaft, o, bone, [[k - 0.056, 0.019], [k - 0.05, 0.0215], [k - 0.014, 0.0215], [k - 0.008, 0.019]], 'cord', (_a, _r, v) => {
-    v.rgb(col('#b9a070'))
+    v.rgb(madder, 2.1)
   })
+  // Carved pale lozenges encircle the broadest part of the head.
+  for (let i = 0; i < q.shaft; i++) {
+    S.surface(2, 2, (r, c, v) => {
+      const a = ((i + (r === 1 ? c * 0.41 : 0.41)) / q.shaft) * TAU
+      const radius = r === 1 ? 0.046 : r === 0 ? 0.039 : 0.041
+      v.at(Math.cos(a) * radius, GRIP_Y + Math.sin(a) * radius, -(k + 0.12 + (r - 1) * 0.027))
+      v.rgb(r === 1 && c === 1 ? shell : amber)
+      v.bone(bone)
+    }, { ...o, inside: [o.ox, o.oy + GRIP_Y, o.oz - k - 0.12] })
+  }
 }
 
 // —— poses ————————————————————————————————————————————————————————
@@ -2594,7 +2818,7 @@ const POSES: Record<NpcPose, PoseDef> = {
   },
   accept_gift: {
     all: {
-      drop: 0.025, spine: -0.18, chest: -0.08, neck: -0.1, head: -0.18,
+      drop: 0.025, spine: -0.13, chest: -0.05, neck: -0.04, head: -0.035,
       fFlex: 1.0, fAbd: 0.1, fElbow: 0.5, fPalm: 1.45,
       tFlex: 1.0, tAbd: 0.1, tElbow: 0.5, tPalm: 1.45,
       tCurl: 0.15, fCurl: 0.15,
@@ -2605,7 +2829,7 @@ const POSES: Record<NpcPose, PoseDef> = {
   laugh_baffled: {
     // Head back, a hand across the belly
     all: {
-      neck: 0.12, head: 0.24, spine: 0.04, chest: 0.06, fFlex: 0, fAbd: 0.05, fTwist: 0.9, fElbow: 1.3,
+      neck: 0.08, head: 0.145, spine: 0.04, chest: 0.06, fFlex: 0, fAbd: 0.05, fTwist: 0.9, fElbow: 1.3,
       brow: 0.7, squint: 0.8, jaw: 0.6,
     },
     tool: HOLD,
@@ -2715,6 +2939,16 @@ function solveTwoBone(
 // —— the rig ———————————————————————————————————————————————————————
 
 export type IslanderMotion = {
+  /** Short actions layered onto the usual pose. Phase runs once from 0 to 1. */
+  work?: 'fish' | 'gather' | 'stoke' | 'greet'
+  workPhase?: number
+  /** Keep the rod in the right hand between casts, even while waving. */
+  holdRod?: boolean
+  /** Surface height in world metres at the fishing float. */
+  waterY?: number
+  /** Envelope of this speaker's audio, and whether they are addressing a nearby player. */
+  voice?: number
+  contact?: boolean
   /** Ground speed, m/s. Drives the stride and switches to a run above ~2.5. */
   speed: number
   /** Yaw rate, rad/s: turning on the spot shuffles the feet. */
@@ -2723,10 +2957,86 @@ export type IslanderMotion = {
   wading?: number
   /** Rise per metre along the facing direction, so feet land on a slope rather than through it. */
   slope?: number
+  /** Rise per metre to the right, so the uphill and downhill feet meet the same bank. */
+  crossSlope?: number
   /** 0..1 bend down and reach low with both hands (working the reef, picking up shells). */
   reach?: number
   /** 0..1 swimming (Tala crossing the lagoon): the sim holds the root down in the water. */
   swim?: number
+}
+
+/**
+ * Aim the same spring-driven joints the ordinary poses use. Let the shoulders
+ * lead the hand, then let the springs carry the momentum into a new pose if a
+ * visitor interrupts. The tool arm is Tala's right and Oru's left.
+ */
+function workPose(a: Float32Array, id: NpcId, work: IslanderMotion['work'], p: number) {
+  if (work === 'greet') {
+    const lift = smooth(0, .19, p) * (1 - smooth(.7, .94, p))
+    const wave = Math.sin(TAU * (p - .14) * 3) * (id === 'kael' ? .05 : id === 'oru' ? .17 : .33)
+    a[K.fFlex] = mix(a[K.fFlex], id === 'kael' ? 1.25 : 1.4, lift)
+    a[K.fAbd] = mix(a[K.fAbd], .59 + .18 * wave, lift)
+    a[K.fTwist] = mix(a[K.fTwist], .08 + wave, lift)
+    a[K.fElbow] = mix(a[K.fElbow], 1.44 + .18 * wave, lift)
+    a[K.fWrist] = mix(a[K.fWrist], .18 + .45 * wave, lift)
+    a[K.fPalm] = mix(a[K.fPalm], -1.4, lift)
+    a[K.fCurl] = mix(a[K.fCurl], .05, lift)
+    a[K.head] -= .11 * bell((p - .32) / .115)
+    a[K.brow] += .44 * lift
+  } else if (work === 'stoke' && id === 'oru') {
+    // Settle onto bent knees and rake the coals with the plain foot of the staff.
+    const bend = smooth(0, .31, p) * (1 - smooth(.7, .95, p))
+    const push = smooth(.29, .46, p) * (1 - smooth(.63, .78, p))
+    const rake = Math.sin(TAU * (p - .36) * 3) * push
+    a[K.drop] += .33 * bend
+    a[K.hipZ] += .07 * bend
+    a[K.spine] -= .58 * bend
+    a[K.chest] -= .21 * bend
+    a[K.neck] += .23 * bend
+    a[K.head] += .16 * bend
+    a[K.tFlex] = mix(a[K.tFlex], 1.48 + .24 * push, bend)
+    a[K.tAbd] = mix(a[K.tAbd], .06 + .09 * rake, bend)
+    a[K.tElbow] = mix(a[K.tElbow], .71 - .24 * push, bend)
+    a[K.fFlex] = mix(a[K.fFlex], 1.13, bend)
+    a[K.fElbow] = mix(a[K.fElbow], .45, bend)
+    a[K.toolX] = mix(a[K.toolX], .17 + .23 * rake, bend)
+    a[K.toolY] = mix(a[K.toolY], .39 + .19 * push + .04 * rake, bend)
+    a[K.toolZ] = mix(a[K.toolZ], .92, bend)
+  } else if (work === 'fish' && id === 'tala') {
+    // The hook is set by the elbow before the long lift into the other hand.
+    const lift = 1 - smooth(.065, .16, p) + smooth(.615, .735, p)
+    const bite = bell((p - .604) / .034)
+    const flick = bell((p - .12) / .041)
+    const land = smooth(.665, .77, p) * (1 - smooth(.875, .998, p))
+    a[K.spine] += .105 * lift - .08 - .08 * flick
+    a[K.chestYaw] += .18 * land - .09 * flick
+    a[K.tFlex] = .47 + .33 * lift + .45 * flick - .09 * bite
+    a[K.tElbow] = 1.14 + .37 * lift - .42 * flick
+    a[K.tAbd] = .14 + .24 * land
+    a[K.tCurl] = 1.52
+    a[K.tWrist] = .14 + .18 * lift - .1 * bite
+    a[K.fFlex] = .32 + .53 * land
+    a[K.fElbow] = 1.1 + .56 * land
+    a[K.fTwist] = .32 - .13 * land
+    a[K.fCurl] = .36 + .93 * land
+    a[K.tilt] = -.12 * land
+    a[K.brow] += .45 * bite + .22 * land
+  } else if (work === 'gather' && id === 'tala') {
+    const bend = smooth(.015, .25, p) * (1 - smooth(.5, .64, p))
+    const inspect = smooth(.54, .68, p) * (1 - smooth(.82, .97, p))
+    a[K.drop] += .174 * bend
+    a[K.spine] -= .12 * bend
+    a[K.tFlex] = .12 + .55 * bend + .52 * inspect
+    a[K.tElbow] = .25 - .13 * bend + 1.43 * inspect
+    a[K.tTwist] = .46 * inspect
+    a[K.tPalm] = 1.64 * inspect - .56 * bend
+    a[K.tCurl] = .16 + .72 * smooth(.35, .51, p) - .71 * inspect
+    a[K.fFlex] = .17 + .39 * inspect
+    a[K.fElbow] = .26 + 1.28 * inspect
+    a[K.fTwist] = .4 * inspect
+    a[K.fPalm] = 1.24 * inspect
+    a[K.tilt] = -.16 * inspect
+  }
 }
 
 /**
@@ -2761,6 +3071,7 @@ export type IslanderRig = {
   height: number
   readonly pose: NpcPose
   setPose(pose: NpcPose): void
+  react: ReturnType<typeof createExpression>['react']
   update(dt: number, t: number, motion: IslanderMotion): void
   /** Turn the head and neck (clamped) toward a world point, or let them come back to the front. */
   lookAt(target: THREE.Vector3 | null): void
@@ -2860,7 +3171,7 @@ function person(id: NpcId): Person {
         neck: 0.86,
         muscle: 0.25,
         face: {
-          jaw: 0.9, chin: 1, cheek: 1.25, ridge: 0.5, age: 0, eye: 1.12, lidOpen: 17,
+          jaw: 0.9, chin: 1, cheek: 1.25, ridge: 0.5, age: 0, eye: 1.1, lidOpen: 15,
           noseW: 0.96, noseL: 0.76, lipW: 0.98, lipFull: 1.15, smile: 0.55,
           browTilt: -0.2, browThick: 0.75, browArch: 1.2, ear: 0.92, bridge: 0.45,
         },
@@ -2904,7 +3215,7 @@ function person(id: NpcId): Person {
       neck: 0.95,
       muscle: 0.4,
       face: {
-        jaw: 0.98, chin: 0.95, cheek: 1.1, ridge: 1, age: 1, eye: 0.94, lidOpen: 12,
+        jaw: 0.98, chin: 0.95, cheek: 1.1, ridge: 1, age: 1, eye: 0.96, lidOpen: 14,
         noseW: 1.1, noseL: 1.08, lipW: 1, lipFull: 0.85, smile: 0.8,
         browTilt: -0.5, browThick: 1.35, browArch: 1.1, ear: 1.15, bridge: 0.9,
       },
@@ -2942,7 +3253,9 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
     buildArm(S, st, q, i, hasTool && i === toolHand)
     buildLeg(S, st, q, i)
   }
+  const faceStart = S.pos.length
   buildHead(S, st, q)
+  const faceEnd = S.pos.length
   if (id === 'kael') dressKael(S, st, q, torso, scale, toolHand)
   else if (id === 'tala') dressTala(S, brass, st, q, torso)
   else dressOru(S, st, q, torso, scale, toolHand)
@@ -2967,6 +3280,7 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
   const chest = joint('chest', spine, 0, CHEST_Y, 0)
   const neck = joint('neck', chest, 0, NECK_Y, NECK_Z)
   const head = joint('head', neck, 0, HEAD_Y, 0)
+  head.add(createHair(id, q.low))
   const shoulder: THREE.Bone[] = []
   const elbow: THREE.Bone[] = []
   const wrist: THREE.Bone[] = []
@@ -2993,13 +3307,38 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
   const browY = BROW_Y * hy
   const brow = [joint('browR', head, EYE_X * hx, browY, -0.098 * hz), joint('browL', head, -EYE_X * hx, browY, -0.098 * hz)]
   const fingers = [joint('fingersR', wrist[0], 0, KNUCKLE_Y, 0), joint('fingersL', wrist[1], 0, KNUCKLE_Y, 0)]
+  const wrap = [joint('wrapR', hips, hip[0].position.x, HIP_Y, 0), joint('wrapL', hips, hip[1].position.x, HIP_Y, 0)]
 
   // One skinned mesh (two for Tala, whose brass is its own material) on that skeleton.
   // The bounds are set by hand to cover any pose with the spear at full reach:
   // a skinned mesh's own are those of the pose it was bound in.
   const meshes: THREE.SkinnedMesh[] = []
   const skin = (sculpt: Sculpt, material: THREE.Material, name: string) => {
-    const mesh = new THREE.SkinnedMesh(sculpt.build(), material)
+    const geometry = sculpt.build()
+    if (sculpt === S) {
+      // Two small relative shape keys in bind space. All layers of the
+      // mouth, the surrounding skin and Oru's moustache move together.
+      const smile = new Float32Array(S.pos.length)
+      const round = new Float32Array(S.pos.length)
+      for (let i = faceStart; i < faceEnd; i += 3) {
+        const x = S.pos[i] / hx
+        const y = (S.pos[i + 1] - Y_HEAD) / hy
+        const z = (S.pos[i + 2] - NECK_Z) / hz
+        if (z > -0.059 || y > 0.06 || y < -0.032) continue
+        const ax = Math.abs(x)
+        const corner = bell((ax - 0.025) / 0.016) * bell((y - 0.004) / 0.016) * smooth(0, 0.013, ax)
+        const cheek = bell((ax - 0.043) / 0.016) * bell((y - 0.031) / 0.019)
+        smile[i] = Math.sign(x) * corner * 0.004 * hx
+        smile[i + 1] = hy * (corner * 0.008 * (1 + 3 * x) + cheek * 0.0025)
+        smile[i + 2] = hz * (corner * 0.0028 - cheek * 0.0022)
+        const purse = bell(ax / 0.028) * bell((y - 0.003) / 0.013)
+        round[i] = -x * hx * purse * 0.41
+        round[i + 2] = -hz * (purse * 0.004 + corner * 0.003)
+      }
+      geometry.morphTargetsRelative = true
+      geometry.morphAttributes.position = [new THREE.BufferAttribute(smile, 3), new THREE.BufferAttribute(round, 3)]
+    }
+    const mesh = new THREE.SkinnedMesh(geometry, material)
     mesh.name = name
     mesh.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 0.95, 0), 2.6)
     mesh.boundingBox = new THREE.Box3(new THREE.Vector3(-2.6, -1.4, -2.6), new THREE.Vector3(2.6, 3.4, 2.6))
@@ -3011,6 +3350,7 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
   root.updateMatrixWorld(true)
   const skeleton = new THREE.Skeleton(bones)
   for (const mesh of meshes) mesh.bind(skeleton)
+  const handwork = id === 'tala' ? createHandwork(root, q.low) : null
 
   // Small life on the island sits on the detail layer; layers are not inherited
   root.traverse((o) => o.layers.set(DETAIL_LAYER))
@@ -3022,6 +3362,7 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
   const table = {} as Record<NpcPose, Float32Array>
   for (const p of Object.keys(POSES) as NpcPose[]) table[p] = poseVector(POSES[p], who.tool, who.bias)
   let pose: NpcPose = 'idle'
+  let poseAge = 0
   const cur = Float32Array.from(table.idle)
   const tgt = Float32Array.from(table.idle)
   const vel = new Float32Array(NP)
@@ -3043,6 +3384,9 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
   let gazeY = 0
   let eyeYaw = 0
   let eyePitch = 0
+  let converge = 0, fixIn = 0, fixCount = 0, fixX = 0, fixY = 0
+  const expression = createExpression(id)
+  const shapes = meshes[0].morphTargetInfluences!
   const lidClose = (st.face.lidOpen * 2.3 + 2) * DEG
   const footX = [0, 0]
   const footY = [0, 0]
@@ -3086,7 +3430,9 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
   const toolChain = [hips, spine, chest, shoulder[iT], elbow[iT]]
   const toolChainW = [hips, spine, chest, shoulder[iT], elbow[iT], wrist[iT]]
   const freeChain = [hips, spine, chest, shoulder[iF], elbow[iF]]
+  const freeChainW = [...freeChain, wrist[iF]]
   const chestChain = [hips, spine, chest]
+  const headChain = [hips, spine, chest, neck, head]
 
   /**
    * Turn a fist so the shaft through it points along `dir` (body frame),
@@ -3130,6 +3476,10 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
 
   function update(dt: number, t: number, motion: IslanderMotion) {
     // —— the pose, chased by springs ——
+    const p = clamp(motion.workPhase ?? 0, 0, 1)
+    tgt.set(table[pose])
+    if (motion.holdRod) workPose(tgt, id, 'fish', 0)
+    if (motion.work) workPose(tgt, id, motion.work, p)
     const h = clamp(dt, 0, 0.1)
     const sub = h > 0.036 ? 3 : h > 0.018 ? 2 : 1
     const hs = h / sub
@@ -3171,6 +3521,7 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
     const toeOff = (0.7 + 0.25 * runW) * roll
     const lift = (0.07 + 0.09 * runW) * gaitW * (1 - 0.6 * w.wade) * (1 - w.swim)
     const slope = clamp(motion.slope ?? 0, -1.2, 1.2) * afoot
+    const cross = clamp(motion.crossSlope ?? 0, -0.55, 0.55) * afoot
     const walk = gaitW * afoot
     // For the sound only: a foot lands as its stance begins, where its phase wraps to 0
     // (the right foot's phase is `phase`, the left's is half a cycle on). Reads, never writes, the gait.
@@ -3219,7 +3570,7 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
       const cp = Math.cos(pitch)
       const sp = Math.sin(pitch)
       footX[i] = s * (HIP_X * st.hipsW + stand)
-      footY[i] = (pitch < 0 ? ANKLE * cp - BALL * sp : ANKLE * cp + HEEL * sp) + up - slope * fz
+      footY[i] = (pitch < 0 ? ANKLE * cp - BALL * sp : ANKLE * cp + HEEL * sp) + up - slope * fz + cross * footX[i]
       footZ[i] = pitch < 0 ? fz - BALL + ANKLE * sp + BALL * cp : fz + HEEL + ANKLE * sp - HEEL * cp
       footPitch[i] = pitch
     }
@@ -3264,8 +3615,11 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
     chestYaw += 0.05 * Math.sin(TAU * 0.8 * t) * w.beckon * sF + 0.02 * Math.sin(TAU * 1.15 * t) * w.warn
 
     // —— head and eyes: the eyes go first, the neck and head follow ——
-    let eyeYawWant: number
-    let eyePitchWant: number
+    // Inspect the gift, then look up to acknowledge the person who gave it.
+    poseAge += dt
+    const inspect = pose === 'accept_gift' ? bell((poseAge - 0.52) / 0.36) : 0
+    let eyeYawWant = gazeX
+    let eyePitchWant = gazeY
     if (look.has) {
       vT.copy(lookTarget).sub(root.position)
       qInv.copy(root.quaternion).invert()
@@ -3275,8 +3629,6 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
       const pitchTo = Math.atan2(vT.y, Math.hypot(vT.x, vT.z)) - (spineP + chestP) * 0.5
       look.yaw = damp(look.yaw, clamp(yawTo, -1.35, 1.35), 6, dt)
       look.pitch = damp(look.pitch, clamp(pitchTo, -0.6, 0.5), 6, dt)
-      eyeYawWant = clamp(yawTo - look.yaw, -0.5, 0.5)
-      eyePitchWant = clamp(pitchTo - look.pitch, -0.35, 0.3)
     } else {
       // Nothing to look at: a slow wander of the head, and the eyes jumping ahead of it
       const wander = who.glance * (1 - 0.5 * gaitW)
@@ -3295,8 +3647,7 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
       eyeYawWant = gazeX
       eyePitchWant = gazeY
     }
-    eyeYaw = damp(eyeYaw, eyeYawWant, 26, dt)
-    eyePitch = damp(eyePitch, eyePitchWant, 26, dt)
+    const face = expression.update(dt, motion.voice ?? 0, motion.contact ?? false)
     const ly = look.yaw
     const lp = look.pitch
     // What the shoulders turned against the stride, the neck turns back: the head keeps its line
@@ -3304,7 +3655,7 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
     spine.quaternion.setFromEuler(e.set(spineP, -pelvisYaw * 0.6 + ly * 0.08, -rollDyn * 0.55, 'YXZ'))
     chest.quaternion.setFromEuler(e.set(chestP, chestYaw + ly * 0.12, -cur[K.hipRoll] * 0.5 - rollDyn * 0.35, 'YXZ'))
     chest.scale.set(1 + 0.005 * breathe, 1, 1 + 0.014 * breathe)
-    const tilt = cur[K.tilt] + 0.06 * Math.sin(TAU * 0.17 * t + seed) * w.curious
+    const tilt = cur[K.tilt] + face.tilt + 0.06 * Math.sin(TAU * 0.17 * t + seed) * w.curious
     neck.quaternion.setFromEuler(
       e.set(
         cur[K.neck] + lp * 0.4 + 0.3 * w.reach + 0.03 * Math.sin(TAU * 6.2 * t + 1.3) * laughPulse,
@@ -3314,10 +3665,33 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
       ),
     )
     head.quaternion.setFromEuler(
-      e.set(cur[K.head] + lp * 0.6 + 0.2 * w.reach + 0.25 * w.swim, ly * 0.45 + level * 0.4, tilt * 0.65 - rollDyn * 0.05, 'YXZ'),
+      e.set(cur[K.head] + face.nod - 0.09 * inspect + lp * 0.6 + 0.2 * w.reach + 0.25 * w.swim, ly * 0.45 + level * 0.4, tilt * 0.65 - rollDyn * 0.05, 'YXZ'),
     )
 
     // —— face ——
+    // Resolve gaze in the animated head, after the lean, turn, tilt and nod.
+    // The two eyes share a fixation, with a little convergence at arm's length.
+    let vergence = 0
+    if (look.has) {
+      chainPoint(headChain, vT.set(0, EYE_Y * hy, EYE_Z * hz), vA)
+      chainQuat(headChain, qChain)
+      vT.copy(lookTarget).sub(root.position).applyQuaternion(qInv.copy(root.quaternion).invert())
+        .multiplyScalar(1 / scale).sub(vA).applyQuaternion(qChain.invert())
+      const dist = Math.max(0.6, vT.length())
+      vergence = EYE_X * hx / dist
+      fixIn -= dt
+      if (fixIn <= 0) {
+        fixCount++
+        fixIn = 0.38 + 1.15 * hash(fixCount, seed, 12)
+        fixX = (hash(fixCount, seed, 10) - 0.5) * 0.044
+        fixY = hash(fixCount, seed, 11) > 0.78 ? -0.04 : 0.003
+      }
+      eyeYawWant = clamp(Math.atan2(-vT.x, -vT.z) + fixX, -0.46, 0.46)
+      eyePitchWant = clamp(Math.atan2(vT.y, Math.hypot(vT.x, vT.z)) + fixY, -0.31, 0.27)
+    }
+    converge = damp(converge, vergence, 20, dt)
+    eyeYaw = damp(eyeYaw, eyeYawWant, 30, dt)
+    eyePitch = damp(eyePitch, mix(eyePitchWant, -0.21, inspect), 30, dt)
     blinkIn -= dt
     if (blinkIn <= 0) {
       blinkCount++
@@ -3327,22 +3701,23 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
     }
     if (blink > 0) blink = Math.max(0, blink - dt / 0.17)
     const closing = blink > 0 ? Math.sin(Math.PI * (1 - blink) ** 0.7) : 0
-    const squint = clamp(cur[K.squint] + 0.15 * laughPulse, 0, 1)
+    const squint = clamp(cur[K.squint] * 0.52 + 0.06 * laughPulse + 0.1 * face.smile, 0, 1)
     // Lids follow the eye up and down, narrow with a squint, and shut to blink
-    lids.quaternion.setFromAxisAngle(X, eyePitch * 0.6 - lidClose * Math.max(closing, squint * 0.78))
-    e.set(eyePitch, eyeYaw, 0, 'YXZ')
-    eye[0].quaternion.setFromEuler(e)
-    eye[1].quaternion.setFromEuler(e)
-    const browUp = cur[K.brow] + 0.3 * laughPulse
+    lids.quaternion.setFromAxisAngle(X, (eyePitch * 0.43 + face.brow * 0.055) * (1 - closing) - lidClose * Math.max(closing, squint * 0.78))
+    const browUp = cur[K.brow] + 0.3 * laughPulse + face.brow
     const frown = cur[K.frown]
     for (let i = 0; i < 2; i++) {
       const s = SIDES[i]
       // Curious: one brow goes higher than the other
+      eye[i].quaternion.setFromEuler(e.set(eyePitch, eyeYaw + s * converge, 0, 'YXZ'))
       brow[i].position.y = browY + 0.0045 * browUp * (1 + 0.5 * s * w.curious) - 0.0022 * frown
       brow[i].quaternion.setFromAxisAngle(Z, s * (0.28 * frown - 0.08 * browUp))
     }
-    const talk = 0.5 * laughPulse * (0.6 + 0.4 * Math.sin(TAU * 6.2 * t))
-    jaw.quaternion.setFromAxisAngle(X, -0.4 * clamp(cur[K.jaw] + talk, 0, 1.2))
+    const laugh = 0.43 * laughPulse * (0.6 + 0.4 * Math.sin(TAU * 6.2 * t))
+    const relaxed = Math.max(0, 0.48 * (cur[K.jaw] - 0.06)) + laugh
+    jaw.quaternion.setFromAxisAngle(X, -0.36 * clamp(Math.max(relaxed, face.jaw), 0, 1))
+    shapes[0] = clamp(face.smile + w.laugh + 0.28 * w.beckon + 0.18 * w.curious - 0.28 * frown, -0.6, 1)
+    shapes[1] = face.round
 
     // —— arms ——
     const swingT = (0.22 + 0.4 * runW) * gaitW * (hasTool ? 0.25 : 1) * (1 - w.swim)
@@ -3401,9 +3776,16 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
       vT.sub(hips.position).applyQuaternion(qInv)
       vP.applyQuaternion(qInv)
       const kneeAngle = solveTwoBone(hip[i].position, vT, vP, THIGH, SHIN, -1, hip[i].quaternion)
+      // Cloth follows the strides but does not twist like the thighs when
+      // the ankles tuck under the knees. Lay each panel over the bent leg.
+      wrap[i].quaternion.copy(hip[i].quaternion)
+      if (sit > 0.001) wrap[i].quaternion.slerp(q1.setFromEuler(e.set(1.83, -s * 0.78, -s * 0.035, 'YXZ')), sit)
+      wrap[i].position.z = -0.026 * sit
+      wrap[i].scale.x = 1 - 0.2 * sit
+      wrap[i].scale.y = 1 - (id === 'oru' ? 0.12 : 0.03) * sit
       knee[i].quaternion.setFromAxisAngle(X, kneeAngle)
       // The sole follows the ground and the roll of the step, or lies on its edge to sit
-      e.set((Math.atan(slope) + footPitch[i]) * (1 - sit), s * 0.9 * sit, -s * 1.3 * sit, 'YXZ')
+      e.set((Math.atan(slope) + footPitch[i]) * (1 - sit), s * 0.9 * sit, Math.atan(cross) * (1 - sit) - s * 1.3 * sit, 'YXZ')
       q1.setFromEuler(e).premultiply(qInv)
       q2.copy(hip[i].quaternion).multiply(knee[i].quaternion).invert()
       ankle[i].quaternion.copy(q2).multiply(q1)
@@ -3444,6 +3826,15 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
         aimFist(freeChain, wrist[iF], toolDir, grip)
       }
     }
+    if (handwork) {
+      if (motion.holdRod || motion.work === 'fish' || motion.work === 'gather') {
+        chainPoint(toolChainW, vT.set(-.03, -.085, 0), vA).multiplyScalar(scale)
+        chainPoint(freeChainW, vT.set(.026, -.084, 0), vB).multiplyScalar(scale)
+        chainQuat(toolChainW, qChain)
+        const gathered = motion.work === 'gather'
+        handwork.update(gathered ? 'gather' : 'fish', motion.holdRod ? 0 : p, t, (motion.waterY ?? 0) - root.position.y, vA, vB, qChain)
+      } else handwork.hide()
+    }
   }
 
   return {
@@ -3456,9 +3847,11 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
     get pose() {
       return pose
     },
+    react: expression.react,
     setPose(next: NpcPose) {
       if (next === pose) return
       pose = next
+      poseAge = 0
       tgt.set(table[next])
     },
     update,
@@ -3471,8 +3864,13 @@ export function buildIslander(id: NpcId, opts?: { lowPower?: boolean }): Islande
       }
     },
     snapPose() {
+      expression.reset()
+      handwork?.hide()
+      tgt.set(table[pose])
+      converge = eyePitch = eyeYaw = shapes[0] = shapes[1] = 0
       cur.set(tgt)
       vel.fill(0)
+      gaitW = runW = w.reach = w.swim = w.wade = 0
       w.warn = pose === 'warn_spear_raise' ? 1 : 0
       w.laugh = pose === 'laugh_baffled' ? 1 : 0
       w.beckon = pose === 'beckon_follow' ? 1 : 0

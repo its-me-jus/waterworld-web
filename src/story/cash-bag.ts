@@ -163,7 +163,8 @@ export interface HeistProps {
   isInWorld(id: string): boolean
   /** Washed ashore: salvage back where it was, the bag back in your hands, no bills about. */
   resetProps(): void
-  update(dt: number, t: number, weather: TribeWeather, eye?: THREE.Vector3): void
+  /** stoke is the force of the elder's current stroke on the coals, from 0 to 1. */
+  update(dt: number, t: number, weather: TribeWeather, eye?: THREE.Vector3, stoke?: number): void
   spots: HeistSpots
   /** The camp fire's flames as last drawn (strength, night, storm, flicker), for its sound. */
   readonly fire: Readonly<CampFireState>
@@ -1296,7 +1297,7 @@ export function createHeistProps(scene: THREE.Scene, opts: HeistPropsOptions): H
   fireGroup.position.copy(fireAt)
   group.add(fireGroup)
   // Added once and never hidden or removed: a light leaving the scene rebuilds
-  // every lit shader in it. By day it is simply at zero.
+  // every lit shader in it. By day it gives a little warmth under the thatch.
   const fireLight = new THREE.PointLight('#ff9a4a', 0, 22, 2)
   fireLight.castShadow = false
   fireLight.position.set(0, 0.6, 0)
@@ -1919,14 +1920,13 @@ export function createHeistProps(scene: THREE.Scene, opts: HeistPropsOptions): H
   const anchors = [totemAt, fireAt, reefAnchor, stashAt, perchAnchor]
   const FAR2 = FAR * FAR
 
-  function update(dt: number, t: number, weather: TribeWeather, eye?: THREE.Vector3) {
+  function update(dt: number, t: number, weather: TribeWeather, eye?: THREE.Vector3, stoke = 0) {
     now = t
     tideNow = weather.tide
     let anyNear = !eye
     if (eye) for (const a of anchors) if (eye.distanceToSquared(a) < FAR2) anyNear = true
 
-    // The camp: its fire is a light only after dark, damped by rain, never put away
-    camp.update(dt, t, weather, eye)
+    camp.update(dt, t, weather, eye, stoke)
 
     if (anyNear) {
       for (const s of salvage) {

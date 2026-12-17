@@ -14,8 +14,8 @@
  * surface its own bus also goes dark and quiet by the rule the sea's layers
  * use (underW from submersion).
  *
- * Positioned with one equal-power PannerNode for the fire and one per
- * islander; the AudioListener follows the camera.
+ * Positioned with one equal-power PannerNode for the fire, one per
+ * islander and one for Tala's float. The AudioListener follows the camera.
  *
  * The synthesis functions are plain loops over Float32Arrays and the engine
  * takes any BaseAudioContext, so the dev audition (tribe-sound-dev.ts) runs
@@ -800,9 +800,91 @@ export function prepareVoiceFile(ctx: BaseAudioContext, raw: AudioBuffer) {
   return toBuffer(ctx, rmsTo(x, 0.1, 0.95), rate)
 }
 
-// —— banks ——————————————————————————————————————————————————————
+// -- working the shore and the fire --------------------------------
+
+export type WorkCue = 'cast' | 'bite' | 'gather' | 'stoke'
+
+/** The pitch of a little air pocket rises quickly as it breaks the surface. */
+function plip(out: Float32Array, at: number, f: number, level: number, rate: number) {
+  const start = Math.floor(at * rate)
+  const len = Math.min(Math.ceil(rate * 0.067), out.length - start)
+  for (let k = 0; k < len; k++) {
+    const t = k / rate
+    out[start + k] += level * Math.min(1, t * 900) * Math.exp(-t * 96) * Math.sin(2 * Math.PI * f * t * (1 + 7 * t))
+  }
+}
+
+function renderWork(rate: number, r: Rng, cue: WorkCue) {
+  const out = new Float32Array(Math.ceil(rate * 0.72))
+  switch (cue) {
+    case 'cast':
+      // Air rolling off the cane, then the much thinner sound of the line.
+      layer(out, rate, r, { at: 0, lo: 180, hi: 650, attack: 0.10, tau: 0.053, amp: 0.75 })
+      layer(out, rate, r, { at: 0.034, lo: 1300, hi: 4700, attack: 0.11, tau: 0.056, amp: 0.3 })
+      break
+    case 'bite':
+      // The float dives. A second slap follows as the tail clears the water.
+      plip(out, 0, 315, 1.6, rate)
+      for (const at of [0.013, 0.14 + 0.06 * r()]) {
+        layer(out, rate, r, { at, lo: 150, hi: 930, attack: 0.009, tau: 0.046, amp: 0.53 })
+        layer(out, rate, r, { at, lo: 980, hi: 5800, attack: 0.003, tau: 0.062, amp: 0.22, grain: 140 })
+      }
+      for (let j = 0; j < 19; j++) plip(out, 0.05 + r() * 0.42, 600 + r() * 2100, 0.04 + 0.16 * r(), rate)
+      break
+    case 'gather':
+      // Fingertips rake through sand. Two little shells knock together.
+      layer(out, rate, r, { at: 0, lo: 780, hi: 4600, attack: 0.04, tau: 0.1, amp: 0.06, grain: 220 })
+      for (const t of [0.14, 0.19 + r() * 0.02, 0.32 + r() * 0.06]) {
+        const at = Math.floor(t * rate)
+        const f = 1540 + r() * 380
+        addInto(out, ring(rate, r, f, 64, 0.0016, 0.076), at, 2.7, false)
+        addInto(out, ring(rate, r, f * 1.71, 112, 0.0008, 0.046), at, 1.8, false)
+        addBurst(out, at, 0.0006, 0.55, rate, r, false)
+      }
+      break
+    case 'stoke':
+      // Charcoal shifting, then a rush of sparks as air gets under the logs.
+      layer(out, rate, r, { at: 0, lo: 120, hi: 740, attack: 0.06, tau: 0.1, amp: 0.16 })
+      layer(out, rate, r, { at: 0.09, lo: 750, hi: 4200, attack: 0.12, tau: 0.08, amp: 0.065 })
+      crackles(out, rate, r, 0.1, 0.68, 69, 0.96)
+      addInto(out, renderFireSnap(rate, r), Math.floor(rate * 0.24), 0.48, false)
+      break
+  }
+  hp(out, 70, rate)
+  const fade = Math.ceil(rate * 0.02)
+  for (let k = 0; k < fade; k++) out[out.length - 1 - k] *= k / fade
+  return energyTo(out, 0.004, rate)
+}
+
+/** Dense individual taps on broad leaves, diffuse overhead. The weather bus already has the wash of rain. */
+function renderThatch(ctx: BaseAudioContext, r: Rng, lowPower: boolean) {
+  const rate = 16000
+  const b = ctx.createBuffer(2, Math.floor(rate * (lowPower ? 3.7 : 5.9)), rate)
+  // Ring each leaf once, then scatter its taps. Resonating every sample of
+  // the stereo bed takes longer than a whole frame on some phones.
+  const leaves = Array.from({ length: 36 }, () => {
+    const tap = ring(rate, r, 510 + r() * 2700, 180 + r() * 420, 0.001 + 0.002 * r(), 0.022)
+    addBurst(tap, 0, 0.0016, 0.11, rate, r, false)
+    lp(tap, 3100, rate)
+    return peakTo(tap, 1)
+  })
+  for (let side = 0; side < 2; side++) {
+    const x = b.getChannelData(side)
+    for (let i = 0; i < b.duration * 185; i++) {
+      const tap = leaves[i % leaves.length]
+      addInto(x, tap, Math.floor(r() * x.length), 0.28 + 0.72 * r() ** 4, true)
+    }
+    rmsTo(x, 0.052)
+  }
+  return b
+}
+
+// -- banks ------------------------------------------------------
 
 export type SoundBanks = {
+  work: Record<WorkCue, AudioBuffer>
+  float: AudioBuffer
+  thatch: AudioBuffer
   roar: AudioBuffer
   hiss: AudioBuffer
   crackle: AudioBuffer
@@ -833,6 +915,7 @@ export function bankJobs(ctx: BaseAudioContext, lowPower: boolean, seed = 7): { 
   const variants = lowPower ? 4 : 6
   const r = makeRng(seed)
   const banks = {
+    work: {},
     snaps: [],
     steps: { sand: [], 'wet-sand': [], earth: [], leaves: [], rock: [], wade: [] },
     voices: {},
@@ -863,6 +946,18 @@ export function bankJobs(ctx: BaseAudioContext, lowPower: boolean, seed = 7): { 
   for (const id of ['kael', 'tala', 'oru'] as const) {
     for (const v of VOICES[id]) jobs.push(() => (banks.voices[v] = toBuffer(ctx, renderVoice(rate, r, v), rate)))
   }
+  const workRate = Math.min(rate, 22050)
+  for (const cue of ['cast', 'bite', 'gather', 'stoke'] as const) {
+    jobs.push(() => (banks.work[cue] = toBuffer(ctx, renderWork(workRate, r, cue), workRate)))
+  }
+  jobs.push(() => {
+    const hit = new Float32Array(Math.ceil(0.21 * workRate))
+    plip(hit, 0.006, 610, 0.55, workRate)
+    plip(hit, 0.055, 930, 0.18, workRate)
+    layer(hit, workRate, r, { at: 0, lo: 480, hi: 4200, attack: 0.003, tau: 0.023, amp: 0.20 })
+    banks.float = toBuffer(ctx, hit, workRate)
+  })
+  jobs.push(() => (banks.thatch = renderThatch(ctx, r, lowPower)))
   return { banks, jobs }
 }
 
@@ -908,6 +1003,36 @@ const VOICE_TRIM: Record<VoiceName, number> = {
   'oru-yes': 0.7,
 }
 const KNOCK_LEVEL = 0.32
+
+/** How far the lips part. A nasal hum moves the chin much less than a gasp,
+ * even when the two clips were mixed to the same loudness. */
+const JAW_RANGE: Record<VoiceName, number> = {
+  'kael-breath': 0.18, 'kael-exhale': 0.34, 'kael-charge': 0.86, 'kael-snort': 0.25, 'kael-sigh': 0.48,
+  'tala-breath': 0.4, 'tala-gasp': 0.96, 'tala-eh': 0.79, 'tala-call': 0.39, 'tala-laugh': 1,
+  'oru-hm': 0.19, 'oru-chuckle': 0.78, 'oru-yes': 0.28,
+}
+const ENVELOPE_HZ = 50
+const envelopes = new WeakMap<AudioBuffer, Float32Array>()
+
+/** Both the synthetic and recorded banks are mono at RMS 0.1. Measure a
+ * 40 ms window every 20 ms to retain individual syllables without following
+ * the pitch. Cache by buffer so swapping in an MP3 leaves active takes alone. */
+function mouthEnvelope(buf: AudioBuffer) {
+  const cached = envelopes.get(buf)
+  if (cached) return cached
+  const x = buf.getChannelData(0)
+  const hop = buf.sampleRate / ENVELOPE_HZ
+  const levels = new Float32Array(Math.ceil(buf.duration * ENVELOPE_HZ) + 1)
+  for (let k = 1; k < levels.length - 1; k++) {
+    const lo = Math.floor((k - 1) * hop)
+    const hi = Math.min(x.length, Math.floor((k + 1) * hop))
+    let energy = 0
+    for (let i = lo; i < hi; i++) energy += x[i] * x[i]
+    levels[k] = clamp01((Math.sqrt(energy / (hi - lo)) - 0.007) / 0.145) ** 0.75
+  }
+  envelopes.set(buf, levels)
+  return levels
+}
 
 // —— the engine: one graph in any context ————————————————————————————
 
@@ -962,7 +1087,25 @@ export function createEngine(ctx: BaseAudioContext, dest: AudioNode, banks: Soun
     return n
   }
 
-  function shot(buf: AudioBuffer, to: AudioNode, gain: number, rate: number, when: number, limit: number) {
+  type Utterance = { id: NpcId; levels: Float32Array; range: number; start: number; rate: number; duration: number }
+  const speaking: Utterance[] = []
+  function voiceLevel(id: NpcId, now = ctx.currentTime) {
+    let level = 0
+    for (let i = 0; i < speaking.length; i++) {
+      const v = speaking[i]
+      if (v.id !== id || now < v.start) continue
+      const age = (now - v.start) * v.rate
+      if (age >= v.duration) continue
+      const pos = age * ENVELOPE_HZ
+      const k = Math.floor(pos)
+      if (k + 1 >= v.levels.length) continue
+      const sample = v.levels[k] + (pos - k) * (v.levels[k + 1] - v.levels[k])
+      level = Math.max(level, sample * v.range)
+    }
+    return level
+  }
+
+  function shot(buf: AudioBuffer, to: AudioNode, gain: number, rate: number, when: number, limit: number, take?: Utterance) {
     if (stats.live >= limit) {
       stats.dropped++
       return false
@@ -977,12 +1120,14 @@ export function createEngine(ctx: BaseAudioContext, dest: AudioNode, banks: Soun
     stats.started++
     if (stats.live > stats.maxLive) stats.maxLive = stats.live
     src.onended = () => {
+      if (take) speaking.splice(speaking.indexOf(take), 1)
       stats.live--
       stats.ended++
       src.disconnect()
       g.disconnect()
     }
     src.start(when)
+    if (take) speaking.push(take)
     return true
   }
 
@@ -1055,7 +1200,50 @@ export function createEngine(ctx: BaseAudioContext, dest: AudioNode, banks: Soun
     else firePan.disconnect()
   }
 
+  // The roof is wider than the listener, so keep its diffuse stereo field.
+  // Start it only in a shower at the shelter and release it after the fade.
+  const roof = node(ctx.createGain())
+  roof.gain.value = 0
+  roof.connect(dest)
+  let shower: AudioBufferSourceNode | null = null
+  let fadeUntil = 0
+  function patter(wet: number, when: number) {
+    if (wet > 0.003) {
+      if (!shower) {
+        shower = ctx.createBufferSource()
+        shower.buffer = banks.thatch
+        shower.loop = true
+        shower.connect(roof)
+        shower.start(when, when % banks.thatch.duration)
+      }
+      fadeUntil = when + 0.7
+      roof.gain.setTargetAtTime(0.27 * wet, when, 0.095)
+    } else if (shower) {
+      roof.gain.setTargetAtTime(0, when, 0.095)
+      if (ctx.currentTime > fadeUntil) {
+        shower.stop()
+        shower.disconnect()
+        shower = null
+      }
+    }
+  }
+
   // —— the people ——
+  const floatPan = node(makePanner(ctx, 1.55, 1))
+  floatPan.connect(dest)
+  const workRng = makeRng(seed + 23)
+  const levels = { cast: 0.29, bite: 0.46, gather: 0.21, stoke: 0.32 }
+  function work(p: PersonVoice, cue: WorkCue, when: number) {
+    // Keep the staff's scrape at the fire and the fish splashing at the float.
+    // Other sounds follow the hands. Leave the last two voice slots free.
+    const to = cue === 'stoke' ? fireMix : cue === 'bite' ? floatPan : p.stepIn
+    const rate = 0.91 + 0.17 * workRng()
+    const gain = levels[cue] * (0.89 + 0.2 * workRng())
+    const played = shot(banks.work[cue], to, gain, rate, when, STEP_CAP)
+    if (played && cue === 'cast') shot(banks.float, floatPan, 0.28, rate, when + 0.945, STEP_CAP)
+    return played
+  }
+
   const people = (['kael', 'tala', 'oru'] as const).map((id): PersonVoice => {
     // A gentle rolloff: bare feet on sand at 7 m still just carry over a beach's surf
     const panner = node(makePanner(ctx, 1.4, 1))
@@ -1103,7 +1291,11 @@ export function createEngine(ctx: BaseAudioContext, dest: AudioNode, banks: Soun
     const buf = banks.voices[name]
     if (!buf) return false
     p.lastVoice = when
-    return shot(buf, p.voiceIn, VOICE_LEVEL * PEOPLE[p.id].voice * VOICE_TRIM[name], 0.97 + 0.06 * r(), when, limit)
+    const rate = 0.97 + 0.06 * r()
+    return shot(buf, p.voiceIn, VOICE_LEVEL * PEOPLE[p.id].voice * VOICE_TRIM[name], rate, when, limit, {
+      id: p.id, levels: mouthEnvelope(buf), range: JAW_RANGE[name],
+      start: Math.max(when, ctx.currentTime), rate, duration: buf.duration,
+    })
   }
 
   /**
@@ -1131,9 +1323,13 @@ export function createEngine(ctx: BaseAudioContext, dest: AudioNode, banks: Soun
       return fireConnected
     },
     fire,
+    patter,
+    floatPan,
+    work,
     people,
     step,
     say,
+    voiceLevel,
     knock,
     rng: r,
   }
@@ -1319,6 +1515,13 @@ export function createIslandSound(o: IslandSoundOptions) {
 
     // —— the fire ——
     const dFire = Math.hypot(cp.x - o.firePos.x, cp.y - o.firePos.y, cp.z - o.firePos.z)
+    // The eaves are 3.65 m from the hearth. Crossfade across their edge and
+    // exclude observers above the thatch, including the approach by air.
+    const underRoof = dFire < 7 && rain > 0
+      ? (1 - smooth(2.9, 4.4, Math.hypot(cp.x - o.firePos.x, cp.z - o.firePos.z))) *
+        (1 - smooth(2.45, 3.25, cp.y - o.firePos.y))
+      : 0
+    eng.patter(family.fire ? rain * underRoof : 0, now)
     if (dFire < FIRE_GONE - 5) eng.connectFire(true)
     else if (dFire > FIRE_GONE) eng.connectFire(false)
     if (dFire < FIRE_GONE) {
@@ -1365,6 +1568,23 @@ export function createIslandSound(o: IslandSoundOptions) {
       const p = eng.people[later.who]
       if (family.voices && p.heard && p.d < 16) eng.say(p, later.name, now)
     }
+  }
+
+  /** Work beats from the animation clock, with the same near-field cull as footfalls. */
+  function work(id: NpcId, what: WorkCue) {
+    if (!eng || !ctx || ctx.state !== 'running' || !(what === 'stoke' ? family.fire : family.steps)) return
+    const i = id === 'kael' ? 0 : id === 'tala' ? 1 : 2
+    const p = eng.people[i]
+    const root = rigs[i]?.root
+    if (!root?.visible || !p.heard || p.d > STEP_FAR) return
+    const now = ctx.currentTime
+    if (what === 'cast' || what === 'bite') {
+      // Match the float's local offset (+0.25, water level, -2.8).
+      const s = Math.sin(root.rotation.y), c = Math.cos(root.rotation.y)
+      placePanner(eng.floatPan, root.position.x + 0.25 * c - 2.8 * s, tideNow,
+        root.position.z - 0.25 * s - 2.8 * c, now, true)
+    }
+    eng.work(p, what, now)
   }
 
   /** From the tribe sim's onCue: a moment in an encounter, voiced sparingly. */
@@ -1423,6 +1643,13 @@ export function createIslandSound(o: IslandSoundOptions) {
   return {
     update,
     cue,
+    work,
+    /** Jaw opening on the audio clock. A muted or distant voice stays still. */
+    voiceLevel(id: NpcId) {
+      if (!eng || !family.voices || ctx?.state !== 'running') return 0
+      const p = eng.people[id === 'kael' ? 0 : id === 'tala' ? 1 : 2]
+      return p.heard && p.d < VOICE_FAR ? eng.voiceLevel(id) : 0
+    },
     /** Dev: on/off per family, for A/B against the bare mix. */
     setFamily(which: 'fire' | 'steps' | 'voices', on: boolean) {
       family[which] = on

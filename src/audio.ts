@@ -43,6 +43,9 @@ export type AudioFrame = {
   lightning: number
   /** One-shot clap intensity this frame (0 most of the time). */
   thunder: number
+  /** Bearing relative to the listener when the sound arrives, and range in metres. */
+  thunderPan?: number
+  thunderDistance?: number
   /**
    * Climate daylight, 0 clear night … 1 noon. Only the quiet music bed reads
    * it; left out, the bed stays on its daytime pick.
@@ -707,9 +710,18 @@ export function createOceanAudio() {
   }
 
   /** Distant→close thunder clap after a lightning flash. */
-  function playThunder(intensity: number) {
+  function playThunder(intensity: number, pan: number, distance: number, submerged: number) {
     if (!ctx || !master || intensity <= 0) return
-    const dest = weatherBus ?? master
+    // Roll off the crack over long distances. A dive in the gap between
+    // flash and clap leaves a muted rumble through the water.
+    const far = clamp01((distance - 550) / 650)
+    const dest = ctx.createBiquadFilter()
+    dest.type = 'lowpass'
+    dest.frequency.value = (6900 - far * 4700) * (1 - 0.92 * submerged)
+    const direction = ctx.createStereoPanner()
+    direction.pan.value = pan * (0.7 - 0.45 * submerged)
+    dest.connect(direction).connect(weatherBus ?? master)
+    intensity *= 1 - 0.58 * submerged
 
     if (samples.thunder) {
       playBuffer(ctx, dest, samples.thunder, {
@@ -919,7 +931,7 @@ export function createOceanAudio() {
     }
     lastSub = submersion
 
-    if (thunder > 0) playThunder(thunder)
+    if (thunder > 0) playThunder(thunder, frame.thunderPan ?? 0, frame.thunderDistance ?? 800, submersion)
 
     // Two contacts per stride; transition/airborne frames cannot plant a foot.
     if (ready && lastMode === 'walk' && walking && frame.grounded !== false && moving > 0.15 && speed > 0.3 && footCool <= 0) {

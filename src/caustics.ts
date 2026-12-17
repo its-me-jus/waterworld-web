@@ -1,5 +1,11 @@
 import * as THREE from 'three'
 
+/** Sunward unit vector below the interface, by Snell's law. */
+export function waterLight(sun: THREE.Vector3, out: THREE.Vector3) {
+  const x = sun.x / 1.333, z = sun.z / 1.333
+  return out.set(x, Math.sqrt(Math.max(0, 1 - x * x - z * z)), z)
+}
+
 /**
  * Caustics — the net of bright, shifting lines sunlight throws on a sandy
  * seabed. They are what tells your eye the water above you is moving and the
@@ -11,7 +17,47 @@ import * as THREE from 'three'
  * whole effect is driven by a single `update` per frame.
  */
 
+// Focus light through six crossing periodic waves. Each point on the water
+// deflects a ray along the local slope. Where rays land together we get
+// bright filaments. Do this once and keep a single, mipmapped R8 texture.
+function causticTile() {
+  const size = 256
+  const samples = size * 2
+  const waveMask = samples - 1, tileMask = size - 1
+  const energy = new Float32Array(size * size)
+  const sine = Float32Array.from({ length: samples }, (_, i) => Math.sin(i * 2 * Math.PI / samples))
+  for (let y = 0; y < samples; y++) {
+    for (let x = 0; x < samples; x++) {
+      const a = sine[(4*x + 2*y) & waveMask] * 7.4
+      const b = sine[(x - 5*y + 33) & waveMask] * 6
+      const c = sine[(7*x - 3*y + 166) & waveMask] * 3.5
+      const d = sine[(4*x + 9*y - 123) & waveMask] * 2.25
+      const e = sine[(6*x - 10*y + 129) & waveMask] * 1.5
+      const f = sine[(11*x + 3*y + 192) & waveMask] * 1.22
+      const u = x * .5 + a + .2*b + c + .44*d + .6*e + f
+      const v = y * .5 + .5*a - b - .43*c + d - e + .27*f
+      // Distribute each ray among the four closest texels, including seams.
+      const i = Math.floor(u), j = Math.floor(v)
+      const dx = u - i, dy = v - j
+      const x0 = i & tileMask, x1 = (i + 1) & tileMask
+      const y0 = (j & tileMask) * size, y1 = ((j + 1) & tileMask) * size
+      energy[y0 + x0] += (1 - dx) * (1 - dy)
+      energy[y0 + x1] += dx * (1 - dy)
+      energy[y1 + x0] += (1 - dx) * dy
+      energy[y1 + x1] += dx * dy
+    }
+  }
+  const pixels = Uint8Array.from(energy, v => Math.min(255, Math.round(v * 9.5)))
+  const tile = new THREE.DataTexture(pixels, size, size, THREE.RedFormat)
+  tile.wrapS = tile.wrapT = THREE.RepeatWrapping
+  tile.magFilter = THREE.LinearFilter
+  tile.minFilter = THREE.LinearMipmapLinearFilter
+  tile.generateMipmaps = tile.needsUpdate = true
+  return tile
+}
+
 const uniforms = {
+  uCaustTile: { value: causticTile() },
   uCaustTime: { value: 0 },
   uCaustStrength: { value: 0 },
   uCaustSurface: { value: 0 },
@@ -28,8 +74,15 @@ varying float vCausticExposure;
 `
 
 const VERT_BODY = /* glsl */ `
-#include <begin_vertex>
-vCausticWorld = (modelMatrix * vec4(transformed, 1.0)).xyz;
+#include <project_vertex>
+vec4 causticPosition = vec4(transformed, 1.0);
+#ifdef USE_BATCHING
+causticPosition = batchingMatrix * causticPosition;
+#endif
+#ifdef USE_INSTANCING
+causticPosition = instanceMatrix * causticPosition;
+#endif
+vCausticWorld = (modelMatrix * causticPosition).xyz;
 #ifdef USE_CAUSTIC_EXPOSURE
 vCausticExposure = causticExposure;
 #endif
@@ -37,6 +90,7 @@ vCausticExposure = causticExposure;
 
 const FRAG_DECL = /* glsl */ `
 uniform float uCaustTime;
+uniform sampler2D uCaustTile;
 uniform float uCaustStrength;
 uniform float uCaustSurface;
 uniform float uCaustAir;
@@ -46,21 +100,15 @@ varying vec3 vCausticWorld;
 varying float vCausticExposure;
 #endif
 
-// Tileable water caustic, after the well-known Shadertoy construction: four
-// folded sine passes whose reciprocal lengths pile up into bright filaments.
-float causticPattern(vec2 uv, float t) {
-  vec2 p = mod(uv * 6.28318530718, 6.28318530718) - 250.0;
-  vec2 i = p;
-  float c = 1.0;
-  const float inten = 0.005;
-  for (int n = 0; n < 4; n++) {
-    float tt = t * (1.0 - (3.5 / float(n + 1)));
-    i = p + vec2(cos(tt - i.x) + sin(tt + i.y), sin(tt - i.y) + cos(tt + i.x));
-    c += 1.0 / length(vec2(p.x / (sin(i.x + tt) / inten), p.y / (cos(i.y + tt) / inten)));
-  }
-  c /= 4.0;
-  c = 1.17 - pow(c, 1.4);
-  return pow(abs(c), 8.0);
+// Two crossing trains, bent by a slower swell. Their highlights converge
+// and break up as the crests travel in different directions.
+float causticPattern(vec2 surface, float t) {
+  vec2 uv = surface * .16;
+  vec2 swell = .023 * sin(uv.yx * vec2(11., 15.) + t * vec2(.71, -.89));
+  vec2 crossSea = mat2(.74, .67, -.67, .74) * uv;
+  float a = texture2D(uCaustTile, uv + swell + vec2(.013, .008) * t).r;
+  float b = texture2D(uCaustTile, 1.23 * crossSea - swell.yx + vec2(-.011, .014) * t).r;
+  return .56 * a + .24 * b;
 }
 `
 
@@ -69,14 +117,13 @@ const FRAG_BODY = /* glsl */ `
   float depthBelow = uCaustSurface - vCausticWorld.y;
   if (uCaustStrength > 0.001 && depthBelow > 0.0) {
     vec3 worldNormal = inverseTransformDirection(normal, viewMatrix);
-    // Light lands on upward faces; walls and undersides only catch a little
-    float facing = clamp(worldNormal.y * 0.75 + 0.25, 0.0, 1.0);
-    // Shift the pattern with depth along the sun's slant so it doesn't read as
-    // a flat decal stuck to every surface
-    vec2 uv = vCausticWorld.xz * 0.09 + uCaustSun.xz * vCausticWorld.y * 0.06;
-    float c = causticPattern(uv, uCaustTime * 0.55);
+    // Trace the same refracted direction as the shafts back to the surface.
+    float facing = clamp(dot(worldNormal, uCaustSun) * .82 + .18, 0., 1.);
+    vec2 surface = vCausticWorld.xz + (uCaustSun.xz / uCaustSun.y) * depthBelow;
+    float c = causticPattern(surface, uCaustTime);
     // Fades in just under the surface and thins out with depth
     float fade = exp(-depthBelow * 0.085) * smoothstep(0.0, 0.9, depthBelow);
+    fade *= 1. - smoothstep(18., 45., length(vCausticWorld - cameraPosition));
     #ifdef USE_CAUSTIC_EXPOSURE
     fade *= vCausticExposure;
     #endif
@@ -91,7 +138,7 @@ const FRAG_BODY = /* glsl */ `
 `
 
 export function createCaustics(sunDir: THREE.Vector3) {
-  uniforms.uCaustSun.value.copy(sunDir)
+  waterLight(sunDir, uniforms.uCaustSun.value)
 
   /** Patch every lit material under `root` (once each). */
   function apply(root: THREE.Object3D) {
@@ -102,22 +149,20 @@ export function createCaustics(sunDir: THREE.Vector3) {
       for (const mat of mats) {
         const std = mat as THREE.MeshStandardMaterial
         if (!std.isMeshStandardMaterial || std.userData.caustics) continue
-        // Instanced geometry has no single model matrix to read world position from
-        if ((mesh as THREE.InstancedMesh).isInstancedMesh) continue
         if (mesh.geometry.hasAttribute('causticExposure')) {
           std.defines = { ...std.defines, USE_CAUSTIC_EXPOSURE: 1 }
         }
         std.userData.caustics = true
         const previous = std.onBeforeCompile
+        const key = std.customProgramCacheKey()
         std.onBeforeCompile = (shader, renderer) => {
           previous?.call(std, shader, renderer)
           Object.assign(shader.uniforms, uniforms)
-          shader.vertexShader = VERT_DECL + shader.vertexShader.replace('#include <begin_vertex>', VERT_BODY)
+          shader.vertexShader = VERT_DECL + shader.vertexShader.replace('#include <project_vertex>', VERT_BODY)
           shader.fragmentShader =
             FRAG_DECL + shader.fragmentShader.replace('#include <opaque_fragment>', FRAG_BODY)
         }
-        const key = std.customProgramCacheKey
-        std.customProgramCacheKey = () => `${key.call(std)}|caustics`
+        std.customProgramCacheKey = () => `${key}|caustics`
         std.needsUpdate = true
       }
     })
@@ -133,9 +178,9 @@ export function createCaustics(sunDir: THREE.Vector3) {
     air = false,
   ) {
     uniforms.uCaustTime.value = time
-    uniforms.uCaustStrength.value = strength
+    uniforms.uCaustStrength.value = strength * THREE.MathUtils.smoothstep(sunDir.y, 0, 0.22)
     uniforms.uCaustSurface.value = surfaceY
-    uniforms.uCaustSun.value.copy(sunDir)
+    waterLight(sunDir, uniforms.uCaustSun.value)
     uniforms.uCaustAir.value = air ? 1 : 0
   }
 

@@ -51,10 +51,21 @@
 #world-panel section { border-top: 1px solid #aecdc32e; margin-top: 1rem; padding-top: 0.9rem; }
 #world-panel h3, .world-clock label { font: 600 0.83rem/1.4 system-ui, sans-serif; margin: 0; }
 .world-clock output { color: #e9d6a4; font-variant-numeric: tabular-nums; font-size: 0.87rem; }
-#world-hour { width: 100%; height: 32px; margin: 0.25rem 0; accent-color: #ddcca4; touch-action: none; }
+#world-hour, #look-speed { width: 100%; height: 36px; margin: 0.25rem 0; accent-color: #ddcca4; touch-action: none; }
+.world-look { margin-top: 0.85rem; }
+body:not(.touch-ui) .world-look { display: none; }
 .world-times, .world-places { display: grid; gap: 0.35rem; }
 .world-times { grid-template-columns: repeat(4, 1fr); }
 .world-places { grid-template-columns: repeat(2, 1fr); margin-top: 0.65rem; }
-.world-detail { display: grid; gap: 0.35rem; grid-template-columns: repeat(3, 1fr); margin-top: 0.65rem; }
+.world-detail, .world-weather, .world-visits { display: grid; gap: 0.35rem; grid-template-columns: repeat(3, 1fr); margin-top: 0.65rem; }
+#world-panel .world-visits button { background-color: #f6d29012; border-color: #f9d99b61; color: #ffe6b6; }
+#world-panel .world-visits button:hover { background-color: #f6d29030; }
+#world-panel .flash-choice {
+  display: flex; align-items: center; gap: 0.48rem; min-height: 44px;
+  font-size: 0.75rem; font-weight: 400; color: #d6e5df; cursor: pointer;
+}
+#lightning-flashes { width: 1rem; height: 1rem; margin: 0; accent-color: #e9d6a4; }
+#world-panel .weather-controls { padding-top: 0.25rem; }
+.world-weather { margin-top: 0.2rem; }
 .world-note { margin: 0.3rem 0 0; font-size: 0.74rem; line-height: 1.4; color: #adcfc8; }
-#world-panel .world-detail button[aria-pressed='true'] { background: #a6d6c838; border-color: #e9d6a4aa; }
+#world-panel :is(.world-detail, .world-weather) button[aria-pressed='true'] { background: #a6d6c838; border-color: #e9d6a4aa; }

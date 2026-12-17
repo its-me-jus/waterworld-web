@@ -1,0 +1,129 @@
+.cast {
+  --gold: #ffdc99;
+  --edge: clamp(26px, 5.4vw, 104px);
+  position: fixed;
+  inset: 0;
+  z-index: 45;
+  user-select: none;
+  -webkit-user-select: none;
+  touch-action: none;
+  cursor: grab;
+  color: #fff8e9;
+  text-shadow: 0 2px 12px #051b2299;
+  background:
+    linear-gradient(90deg, #03161dec, #07242999 28%, transparent 58%),
+    linear-gradient(#051c2452, transparent 22%, transparent 67%, #0216199c);
+}
+.cast:active { cursor: grabbing; }
+.cast header, .cast-brand, .cast a, .cast button, .cast-kicker, .cast-title,
+.cast-actions, .cast-lens, .cast-lens > span { display: flex; align-items: center; }
+.cast header {
+  justify-content: space-between;
+  position: absolute;
+  left: max(var(--edge), env(safe-area-inset-left));
+  right: max(var(--edge), env(safe-area-inset-right));
+  top: max(5vh, env(safe-area-inset-top));
+}
+.cast-brand { gap: 13px; font: 22px Georgia, serif; letter-spacing: .035em; }
+.cast-brand svg { width: 39px; color: var(--gold); }
+.cast a, .cast button {
+  border-radius: 100px;
+  color: inherit;
+  background: #092326aa;
+  border: 1px solid #fff5dc65;
+  backdrop-filter: blur(12px);
+  text-decoration: none;
+  font: 600 14px/1.2 "Segoe UI", sans-serif;
+  min-height: 46px;
+  padding: 0 18px;
+  gap: 9px;
+  cursor: pointer;
+  justify-content: center;
+  transition: background .2s, color .2s;
+}
+.cast a { background: #ffe1a6; color: #142b2b; text-shadow: none; border-color: transparent; }
+.cast button svg, .cast a svg, .cast-lens svg { width: 19px; height: 19px; flex: none; }
+.cast button svg { color: var(--gold); }
+.cast button.active, .cast button:active, .cast a:active { background: var(--gold); color: #12292d; }
+.cast button.active svg, .cast button:active svg { color: inherit; }
+@media (hover: hover) {
+  .cast button:hover, .cast a:hover { background: #fff3d5; color: #12292d; }
+  .cast button:hover svg { color: inherit; }
+}
+.cast-copy {
+  position: absolute;
+  left: max(var(--edge), env(safe-area-inset-left));
+  bottom: 13vh;
+  width: min(42vw, 570px);
+}
+.cast-kicker, .cast-role {
+  text-transform: uppercase;
+  font: 600 12px/1.3 "Segoe UI", sans-serif;
+  color: var(--gold);
+  letter-spacing: .2em;
+}
+.cast-kicker { gap: 16px; }
+.cast-kicker i { display: block; width: 58px; height: 1px; background: currentColor; opacity: .7; }
+.cast-kicker span { font-variant-numeric: tabular-nums; letter-spacing: .12em; }
+.cast-title { gap: 9px; margin: 1.6vh 0 1vh; }
+.cast-title h1 { font: 400 clamp(72px, min(10vw, 15vh), 158px)/1 Georgia, serif; margin: 0 22px 0 -0.035em; letter-spacing: -.055em; }
+.cast-title button { width: 46px; padding: 0; }
+.cast-title button svg { width: 24px; height: 24px; }
+.cast-role { color: #fff9ed; letter-spacing: .14em; }
+.cast p { font: 400 clamp(18px, 1.6vw, 24px)/1.38 Georgia, serif; max-width: 23em; min-height: 4.14em; margin: 3vh 0 2.4vh; text-wrap: pretty; }
+.cast-actions { gap: 9px; }
+.cast-actions button { padding: 0 clamp(11px, 1.05vw, 20px); white-space: nowrap; }
+.cast-lens { position: absolute; right: max(var(--edge), env(safe-area-inset-right)); bottom: 6vh; gap: 21px; }
+.cast-lens > span { font-size: 13px; gap: 8px; }
+@media (min-aspect-ratio: 1) and (max-width: 1100px) {
+  .cast-actions { gap: 5px; }
+  .cast-actions button { font-size: 12px; padding: 0 11px; gap: 6px; }
+  .cast-actions button svg { width: 16px; }
+  .cast p { font-size: 17px; }
+  .cast-copy { width: 45vw; bottom: 10vh; }
+}
+@media (min-aspect-ratio: 1) and (max-height: 550px) {
+  .cast { --edge: 3.5vw; }
+  .cast header { top: max(3vh, env(safe-area-inset-top)); }
+  .cast-title { margin: 3px 0; }
+  .cast-title h1 { font-size: 54px; }
+  .cast-copy { bottom: max(4vh, env(safe-area-inset-bottom)); width: 46vw; }
+  .cast p { font-size: 15px; margin: 8px 0; }
+  .cast button, .cast a { font-size: 12px; min-height: 41px; }
+  .cast-title button { width: 41px; }
+  .cast-actions button svg, .cast-lens > span { display: none; }
+  .cast-lens { bottom: max(4vh, env(safe-area-inset-bottom)); }
+  .cast-lens button { padding: 0 11px; }
+}
+@media (max-aspect-ratio: 999/1000) {
+  .cast {
+    --edge: 5vw;
+    background: linear-gradient(#03161da1, transparent 22%, transparent 44%, #031d2399 63%, #04191efc 95%);
+  }
+  .cast header { top: max(2.7vh, env(safe-area-inset-top)); }
+  .cast-brand { font-size: 18px; gap: 8px; }
+  .cast-brand svg { width: 29px; }
+  .cast a, .cast button { font-size: 13px; gap: 6px; min-height: 44px; padding: 0 12px; }
+  .cast-copy { width: auto; right: var(--edge); bottom: max(3.3vh, env(safe-area-inset-bottom)); }
+  .cast-kicker, .cast-role { font-size: 11px; }
+  .cast-title { margin: .6vh 0; }
+  .cast-title h1 { font-size: clamp(46px, 8.5vh, 94px); margin-right: auto; }
+  .cast-title button { width: 44px; padding: 0; }
+  .cast p { font-size: clamp(16px, 2.2vh, 21px); margin: 1.6vh 0; max-width: 31em; }
+  .cast-actions { gap: 7px; }
+  .cast-actions button { flex: 1; padding: 10px 2px; flex-direction: column; border-radius: 15px; background: #103035da; }
+  .cast-actions button.active { background: var(--gold); }
+  .cast-lens { top: max(calc(env(safe-area-inset-top) + 53px), calc(2.7vh + 53px)); bottom: auto; left: var(--edge); justify-content: space-between; }
+  .cast-lens button { background: #08272e99; }
+}
+@media (max-aspect-ratio: 999/1000) and (max-height: 700px) {
+  .cast-copy { bottom: max(2vh, env(safe-area-inset-bottom)); }
+  .cast-title { margin: 3px 0; }
+  .cast p { font-size: 15px; line-height: 1.27; min-height: 3.81em; margin: 8px 0; }
+  .cast-actions button { padding: 6px 2px; font-size: 12px; }
+}
+@media (max-width: 360px) {
+  .cast-brand { font-size: 16px; }
+  .cast a, .cast button { font-size: 12px; }
+  .cast a { padding: 0 10px; }
+}

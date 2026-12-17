@@ -40,6 +40,8 @@ export type Island = {
   centre: THREE.Vector3
   /** World ground height. Deep negative once you're off the shelf. */
   heightAt: (x: number, z: number) => number
+  /** Height on the actual triangles, including the submerged seabed. */
+  meshHeightAt: (x: number, z: number) => number
   /** Height of the drawn sand. Returns -Infinity over rock, vegetation or open water outside the mesh. */
   sandHeightAt: (x: number, z: number) => number
   /** Bake the contact shadow of a loaded palm at island-local coordinates. */
@@ -62,7 +64,7 @@ export type Island = {
   seabed: { texture: THREE.DataTexture; rect: THREE.Vector4; range: THREE.Vector2; fine: number }
   /** Keep aerial perspective matched to the live horizon. */
   /** Horizon colour for the aerial perspective, and how thick it is (1 at sea level). */
-  setHaze: (color: THREE.Color, scale?: number) => void
+  setHaze: (color: THREE.Color, scale?: number, waterDensity?: number) => void
   /**
    * Drive the wind and the key light the leaf backlight reads from. Both come
    * from the weather, which the island itself knows nothing about.
@@ -2938,10 +2940,14 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
         const lz = sz + Math.cos(heading) * -dist - Math.sin(heading) * wobble
         const h = surface(lx, lz)
         if (h < 1.2 || h > 35) continue
+        pathPoints.push([lx, lz])
+        // The trail continues over the beach as bare sand. Lay each stone
+        // above it on the actual slope so it doesn't jut out of the bank.
+        if (geometry.sampleFace(lx, lz, sandShare) > .4) continue
         const stone = new THREE.CylinderGeometry(0.5 + fbm(i, 5.5) * 0.5, 0.6 + fbm(i, 6.6) * 0.5, 0.16, 6)
         stone.rotateY(fbm(i, 7.7) * Math.PI)
-        plant(pathParts, stone, i + 2400, SPECIES.path, lx, h, lz, 0.05)
-        pathPoints.push([lx, lz])
+        const rock = bakeFor(stone, i + 2400, SPECIES.path)
+        pathParts.push(placeAt(layOnGround(rock, lx, lz), lx, heightOnMesh(lx, lz), lz, 0.04))
       }
     }
   }
@@ -4350,9 +4356,9 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
   }
 
   /** Keep aerial perspective matched to the live horizon as day and storms move. */
-  function setHaze(color: THREE.Color, scale = 1) {
+  function setHaze(color: THREE.Color, scale = 1, waterDensity?: number) {
     haze.copy(color)
-    foliage.setHazeScale(scale)
+    foliage.setHazeScale(scale, waterDensity)
   }
 
   function setWeather(
@@ -4373,6 +4379,7 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     terrain,
     centre,
     heightAt,
+    meshHeightAt: (x, z) => heightOnMesh(x - opts.x, z - opts.z),
     sandHeightAt,
     shadePalm: contact.shadePalm,
     resolve,

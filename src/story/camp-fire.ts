@@ -7,7 +7,7 @@ import * as THREE from 'three'
  *  - flames   four upright cards that turn to face the eye, each a different
  *             sheet of the same rising noise, so the fire has a front and a
  *             back and never repeats the same tongue twice
- *  - sparks   specks that leave the coals, wander up on the heat and go out
+ *  - sparks   a slow drift, plus fast streaks dislodged by the elder's staff
  *  - steam    pale puffs that only show when rain is falling on hot stone
  *  - glow     the air round the fire lit by it, after dark
  *
@@ -23,6 +23,7 @@ const vertex = /* glsl */ `
   uniform float uHeight;
   uniform float uStorm;
   uniform float uSparks;
+  uniform float uBurstAge;
   uniform vec2 uWind;
   varying vec2 vUv;
   varying vec4 vSeed;
@@ -49,6 +50,30 @@ const vertex = /* glsl */ `
       world.xz += uWind * up * up * h * (0.1 + uStorm * 0.4);
       // Cards behind the first sit a little back and to the side, so the fire has depth
       world += normalize(vec3(toEye.x, 0.0, toEye.z)) * aSeed.z;
+    } else if (aKind > 3.5) {
+      // One spray per stroke. Hot splinters scatter as the log rolls,
+      // lose their initial speed to drag, then ride the updraft.
+      float seconds = max(0.0, uBurstAge - aSeed.w * 0.29);
+      float age = min(1.0, seconds / (0.66 + aSeed.y * 0.92));
+      vLife = age;
+      if (age <= 0.0 || age >= 1.0) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+      }
+      float angle = aSeed.x * 6.283 + uTime - seconds;
+      vec2 radial = vec2(cos(angle), sin(angle));
+      float kick = 1.0 - exp(-3.2 * seconds);
+      float speed = 0.18 + 0.38 * aSeed.z;
+      vec2 drift = uWind * (0.14 + 0.30 * uStorm) * seconds;
+      world.xz += radial * (0.08 + speed * kick) + drift * seconds;
+      world.y += 0.14 + kick * (0.48 + aSeed.y * 0.74) + 0.57 * seconds;
+      // Short tails point backwards along each spark's own trajectory.
+      vec2 lateral = radial * (3.2 * speed * (1.0 - kick)) + 2.0 * drift;
+      float lift = 0.57 + (1.0 - kick) * (1.54 + 2.37 * aSeed.y);
+      float size = (0.009 + 0.008 * aSeed.w) * (1.0 - age * 0.5);
+      vec3 upv = normalize(cross(toEye, right));
+      world += (right * aCorner.x + upv * aCorner.y) * size;
+      world += vec3(lateral.x, lift, lateral.y) * aCorner.y * 0.017;
     } else if (aKind < 1.5) {
       // A spark: born in the coals, carried up, wandering, burnt out by the end of its life
       float life = 1.3 + aSeed.x * 2.1;
@@ -64,10 +89,10 @@ const vertex = /* glsl */ `
       p.xz += uWind * age * age * (0.5 + uStorm * 2.2);
       world += p;
       // Fewer of them by day and in rain: the ones past the cut are folded away to nothing
-      float on = step(aSeed.w, uSparks);
+      float on = smoothstep(aSeed.w - 0.1, aSeed.w, uSparks);
       float size = (0.01 + aSeed.x * 0.012) * (1.0 - age * 0.55) * on;
       vec3 upv = normalize(cross(toEye, right));
-      world += (right * aCorner.x + upv * aCorner.y) * size;
+      world += (right * aCorner.x + upv * aCorner.y * 1.6) * size;
     } else if (aKind < 2.5) {
       // Steam: a puff off the hot stones for every few raindrops
       float life = 1.6 + aSeed.x * 1.2;
@@ -143,31 +168,37 @@ const fragment = /* glsl */ `
       float width = mix(0.86, 0.1, pow(y, 0.72));
       float body = 1.0 - abs(x) / width;
       // How much fire is left this high up: the noise eats it away toward the top
-      float heat = body * 1.25 + (n - 0.5) * 1.9 * (0.3 + y) - y * 1.3;
+      float heat = body * 1.25 + (n - 0.5) * 2.35 * (0.3 + y) - y * 1.3;
+      // Dark seams between moving fingers of fire.
+      heat -= 0.6 * smoothstep(0.48, 0.68, n2) * smoothstep(0.08, 0.38, y);
       // Nothing may reach the card's own edges, or the fire shows its corners
       heat *= smoothstep(0.0, 0.07, y) * (1.0 - smoothstep(0.8, 0.98, y)) * (1.0 - smoothstep(0.8, 0.98, edge));
       float a = smoothstep(0.02, 0.3, heat);
       if (a < 0.004) discard;
       // White-yellow where it is hottest, through orange, to deep red at the fraying edge
       float core = smoothstep(0.38, 1.0, heat) * (1.0 - smoothstep(0.35, 0.95, y));
-      vec3 col = mix(vec3(1.0, 0.2, 0.02), vec3(1.0, 0.5, 0.07), smoothstep(0.05, 0.42, heat));
-      col = mix(col, vec3(1.0, 0.86, 0.46), core);
+      vec3 col = mix(vec3(1.0, 0.08, 0.01), vec3(1.0, 0.32, 0.035), smoothstep(0.05, 0.42, heat));
+      col = mix(col, vec3(1.0, 0.77, 0.32), core);
       // Blue at the very base, where it feeds
       col = mix(col, vec3(0.35, 0.45, 1.0), (1.0 - smoothstep(0.0, 0.1, y)) * 0.35 * a);
-      float bright = (1.5 + 2.7 * core) * uStrength * uFlicker;
+      float bright = (1.35 + 2.1 * core) * uStrength * uFlicker;
       // By day the flame has to stand against bright sand, so it keeps some body of its own;
       // after dark it is light and nothing else
       float cover = a * mix(0.62, 0.22, uNight) * uStrength;
       gl_FragColor = vec4(col * bright * a, cover);
-    } else if (vKind < 1.5) {
+    } else if (vKind < 1.5 || vKind > 3.5) {
       // —— a spark ——
       vec2 p = vUv * 2.0 - 1.0;
       float d = dot(p, p);
       if (d > 1.0) discard;
-      float fade = (1.0 - vLife) * (1.0 - vLife) * smoothstep(0.0, 0.06, vLife);
+      float burst = step(3.5, vKind);
+      float fade = (1.0 - vLife) * (1.0 - vLife * (1.0 - burst)) * smoothstep(0.0, 0.06, vLife);
       float twinkle = 0.65 + 0.35 * sin(uTime * (17.0 + vSeed.x * 13.0) + vSeed.w * 80.0);
       vec3 col = mix(vec3(1.0, 0.24, 0.03), vec3(1.0, 0.72, 0.3), fade);
-      float k = (1.0 - d) * fade * twinkle * (0.5 + 2.2 * uNight) * uStrength;
+      float k = (1.0 - d) * fade * twinkle * (0.6 + 1.8 * uNight + burst * 1.7) * uStrength;
+      // A much cooler trailing edge than the hot head of each splinter.
+      col = mix(col, mix(vec3(0.84, 0.055, 0.003), vec3(1.0, 0.55, 0.11), vUv.y * vUv.y), burst);
+      k *= mix(1.0, 0.25 + 0.75 * vUv.y, burst);
       gl_FragColor = vec4(col * k * 2.4, 0.0);
     } else if (vKind < 2.5) {
       // —— steam ——
@@ -196,7 +227,7 @@ export interface CampFlames {
    * `strength` 0..1 is how hard the fire is burning (rain damps it), `night`
    * 0..1 how dark it is round it, `flicker` the same pulse the light is given.
    */
-  update(t: number, strength: number, night: number, storm: number, flicker: number): void
+  update(t: number, strength: number, night: number, storm: number, flicker: number, heat: number, burstAge: number): void
   triangles: number
 }
 
@@ -237,6 +268,8 @@ export function createCampFlames(lowPower: boolean): CampFlames {
   card(0, 1.05, 1.5, 0.08, 0.13, 0, 0.04, 0)
   const sparks = lowPower ? 18 : 44
   for (let i = 0; i < sparks; i++) card(1, rand(), rand(), rand(), (i + 0.5) / sparks)
+  const spray = lowPower ? 20 : 40
+  for (let i = 0; i < spray; i++) card(4, rand(), rand(), rand(), (i + 0.5) / spray)
   const steam = lowPower ? 4 : 7
   for (let i = 0; i < steam; i++) card(2, rand(), (i + rand() * 0.6) / steam, rand(), rand())
   card(3, 2.6, 0, 0, 0)
@@ -258,6 +291,7 @@ export function createCampFlames(lowPower: boolean): CampFlames {
     uStorm: { value: 0 },
     uFlicker: { value: 1 },
     uSparks: { value: 0.3 },
+    uBurstAge: { value: 2 },
     uWind: { value: new THREE.Vector2(Math.cos(WIND_HEADING), Math.sin(WIND_HEADING)) },
   }
   const material = new THREE.ShaderMaterial({
@@ -275,20 +309,23 @@ export function createCampFlames(lowPower: boolean): CampFlames {
     blendSrc: THREE.OneFactor,
     blendDst: THREE.OneMinusSrcAlphaFactor,
   })
+  // Every quad tracks the camera. A separate back-face pass adds nothing.
+  material.forceSinglePass = true
   const mesh = new THREE.Mesh(geo, material)
   mesh.name = 'Flames'
   mesh.userData.noShadow = true
   mesh.renderOrder = 2
 
-  function update(t: number, strength: number, night: number, storm: number, flicker: number) {
+  function update(t: number, strength: number, night: number, storm: number, flicker: number, heat: number, burstAge: number) {
     uniforms.uTime.value = t
-    uniforms.uStrength.value = strength
+    uniforms.uStrength.value = strength * (1 + heat * 0.22)
+    uniforms.uBurstAge.value = burstAge
     // Low over its embers by day, standing up after dark; rain beats it down
-    uniforms.uHeight.value = (0.62 + 0.38 * night) * (1 - 0.45 * storm) * (0.92 + 0.08 * flicker)
+    uniforms.uHeight.value = (0.63 + 0.32 * night + heat * 0.46) * (1 - 0.22 * storm) * (0.92 + 0.08 * flicker)
     uniforms.uNight.value = night
     uniforms.uStorm.value = storm
     uniforms.uFlicker.value = flicker
-    uniforms.uSparks.value = (0.22 + 0.78 * night) * (1 - 0.7 * storm)
+    uniforms.uSparks.value = (0.25 + 0.75 * night) * (1 - 0.45 * storm) + 0.3 * heat
   }
 
   return { mesh, update, triangles: index.length / 3 }

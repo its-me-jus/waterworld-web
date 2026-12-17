@@ -45,6 +45,7 @@ uniform vec3 uShadow;
 uniform float uCover;
 uniform float uOpacity;
 uniform vec3 uHaze;
+uniform float uEmber;
 
 varying vec3 vDir;
 
@@ -99,6 +100,16 @@ vec4 bank(float longitude, float cells, float floorY, float lift, vec3 dir,
   vec3 col = shadeCumulus(density, uv.y, side * mirror, forward, uSunDir,
                           uShadow * 1.65, uTint * (2.06 - 1.08 * storm));
   col = mix(col, uHaze, 0.38 * (1.0 - smoothstep(0.0, 0.15, dir.y)));
+  // At grazing angles the dense cores stay violet. The thin edges and
+  // the path through the sunward side of the cloud catch the last light.
+  if (uEmber > .001) {
+    float scatter = pow(max(forward, 0.), 5.);
+    float path = mix(density.r, density.b, smoothstep(-.28,.28,side * mirror)) / max(.05,density.a);
+    float rim = pow(1. - density.a, 1.7) + .21 * path;
+    vec3 base = mix(uShadow, uHaze, .19 + .14 * scatter);
+    vec3 fire = mix(vec3(.69,.102,.083), vec3(2.55,.75,.10), scatter);
+    col = mix(col, base + fire * rim + col * .26, uEmber);
+  }
   return vec4(col, density.a * weight * activity);
 }
 
@@ -120,6 +131,16 @@ void main() {
   alpha *= smoothstep(0.0, mix(0.17, 0.132, storm), d.y);
   vec3 col = mix(uShadow, uTint, max(0.0, 0.76 - storm * (0.08 + 0.84 * sheet)));
   col += uTint * pow(sun, 6.0) * (1.0 - storm) * 0.68;
+  if (uEmber > .001) {
+    // Long wind-stretched threads of high ice are still lit from below
+    // after the lower deck has entered the shadow of the planet.
+    float glow = pow(sun, 3.) * (1. - smoothstep(.28,.95,d.y));
+    float filament = smoothstep(.41,.74,strands) * smoothstep(.26,.62,sheet);
+    float density = smoothstep(.50,.79,sheet);
+    vec3 silk = mix(vec3(.56,.124,.17), vec3(2.,.48,.14), glow);
+    col = mix(col, mix(silk, uShadow, .90 * density), uEmber);
+    alpha = mix(alpha, (.54 * filament + .39 * density) * smoothstep(.07,.25,d.y), uEmber);
+  }
 
   // Composite in premultiplied light. A thin veil brightens the air at
   // the horizon while the water below it still has a visible edge.
@@ -134,6 +155,10 @@ void main() {
     float open = 1.0 - storm * 0.88;
     low.a *= 0.85 * open * smoothstep(0.0, 0.025, d.y);
     high.a *= 0.94 * open * smoothstep(0.015, 0.092, d.y);
+    // Preserve the hot disc through wispy cloud.
+    float through = 1. - uEmber * .6 * smoothstep(.993,1.,sun);
+    low.a *= through;
+    high.a *= through;
     cloud = mix(cloud, vec4(low.rgb, 1.0), low.a);
     cloud = mix(cloud, vec4(high.rgb, 1.0), high.a);
   }
@@ -313,17 +338,21 @@ void main() {
 `
 
 const DAY_HORIZON = new THREE.Color('#7fa8c6')
-const DUSK_HORIZON = new THREE.Color('#c48a6a')
+const DUSK_HORIZON = new THREE.Color('#f39770')
 const NIGHT_HORIZON = new THREE.Color('#08141f')
-const STORM_HORIZON = new THREE.Color('#3a4650')
+const STORM_HORIZON = new THREE.Color('#43586a')
 
 const DAY_CLOUD = new THREE.Color('#f6f1e6')
 const DAY_CLOUD_SHADOW = new THREE.Color('#5d7c94')
-const STORM_CLOUD = new THREE.Color('#8a9198')
-const STORM_CLOUD_SHADOW = new THREE.Color('#2a3238')
+const STORM_CLOUD = new THREE.Color('#788b9f')
+const STORM_CLOUD_SHADOW = new THREE.Color('#1c2336')
 const NIGHT_CLOUD = new THREE.Color('#1a222c')
 /** Low sun lights the cloud deck from underneath — rose and amber, not grey. */
-const DUSK_CLOUD = new THREE.Color('#d98f78')
+const DUSK_CLOUD = new THREE.Color('#ff946a')
+const DUSK_SHADOW = new THREE.Color('#563a62')
+const DUSK_SKYLIGHT = new THREE.Color('#cc9caa')
+const GRAZING_KEY = new THREE.Color('#ffac63')
+const FLASH_HAZE = new THREE.Color('#9caee8')
 const NIGHT_CLOUD_SHADOW = new THREE.Color('#05080c')
 
 /** See the note where it's wired in — brings Preetham's radiances into the
@@ -361,6 +390,7 @@ export function createSky(
   scene.add(sky)
 
   const atmosphere = { value: new THREE.Vector2(1, 0) }
+  const ember = { value: 0 }
   const u = sky.material.uniforms
   u['turbidity'].value = 1.8
   u['rayleigh'].value = 1.55
@@ -386,6 +416,7 @@ export function createSky(
     shader.uniforms.uCloudTint = cloudMat.uniforms.uTint
     shader.uniforms.uDriftTime = cloudMat.uniforms.uTime
     shader.uniforms.uAtmosphere = atmosphere
+    shader.uniforms.uEmber = ember
     shader.uniforms.uSeaFar = seaFar
     shader.uniforms.uSeaHaze = seaHaze
     shader.fragmentShader = shader.fragmentShader
@@ -393,6 +424,7 @@ export function createSky(
         uniform float uDriftTime;
         uniform vec3 uCloudTint;
         uniform vec2 uAtmosphere;
+        uniform float uEmber;
         uniform vec3 uSeaFar;
         uniform vec3 uSeaHaze;
         void main() {`)
@@ -420,11 +452,35 @@ export function createSky(
         skyCol = mix(vec3(0.001, 0.004, 0.012) * (1.0 + air), skyCol, day);
         vec3 amber = vec3(1.0, 0.48, 0.17);
         skyCol += amber * golden * (0.12 + 0.72 * air) * (0.24 + 0.92 * pow(facing, 3.0));
-        skyCol = mix(skyCol, uSeaHaze * (0.6 + 0.6 * air), storm * 0.92);
-        vec3 sunHue = mix(vec3(1.0, 0.46, 0.17), vec3(1.0, 0.95, 0.86), smoothstep(0.0, 0.42, sunY));
+        // Near the terminator the low atmosphere still transmits amber
+        // light. Above it, the earth's shadow brings out a violet belt.
+        if (uEmber > .001) {
+          float last = smoothstep(-.16, .08, sunY);
+          float west = pow(facing, 3.);
+          float height = max(skyY, 0.) / (.6 + .47 * last);
+          vec3 azure = vec3(.028,.042,.155) * (.35 + day);
+          vec3 belt = mix(vec3(.155,.060,.162),vec3(.56,.095,.117),west);
+          vec3 gold = mix(vec3(.67,.153,.099),vec3(2.08,.47,.074),west);
+          vec3 glow = mix(gold, belt, smoothstep(.01,.32,height));
+          glow = mix(glow, azure, smoothstep(.16,.69,height));
+          skyCol = mix(skyCol, glow * (.26 + .74 * last), uEmber);
+        }
+        vec3 overcast = mix(uSeaHaze * vec3(.32,.42,.55), uSeaHaze * 1.26, air);
+        skyCol = mix(skyCol, overcast, storm * .96);
+        vec3 sunHue = mix(vec3(1.0, 0.28, 0.05), vec3(1.0, 0.95, 0.86), smoothstep(0.0, 0.42, sunY));
         float aureole = 0.48 * pow(facing, 24.0) + 1.32 * pow(facing, 144.0) + 3.2 * pow(facing, 1200.0);
-        float direct = smoothstep(-0.02, 0.1, sunY) * (1.0 - storm);
-        skyCol += sunHue * direct * (aureole + 22.0 * sundisc);
+        float direct = smoothstep(-.10, .064, sunY) * (1. - smoothstep(.03,.82,storm));
+        // Flatten the solar limb just before it meets the sea. Keep the
+        // centre on the physical sun vector used for rays and reflections.
+        vec3 axis = direction - vSunDirection;
+        axis.y *= 1. + .12 * uEmber;
+        float radius = length(axis);
+        float edge = max(.0008, fwidth(radius));
+        float limb = mix(.008, .026, uEmber);
+        float disc = 1. - smoothstep(limb - edge, limb + edge, radius);
+        // Conserve the light fed into the shaft buffer as the disc grows.
+        float peak = 22. * .008 * .008 / (limb * limb);
+        skyCol += direct * (sunHue * aureole + mix(sunHue,vec3(1.,.76,.35),uEmber) * peak * disc);
         vec3 seaLine = mix(uSeaFar, uSeaHaze, 0.42);
         vec3 belowCol = mix(seaLine, uSeaFar, smoothstep(0.0, 0.080, -skyY));
         // Beyond the last ripple of the ocean mesh, the trade wind still
@@ -510,6 +566,7 @@ export function createSky(
       uShadow: { value: DAY_CLOUD_SHADOW.clone() },
       uCover: { value: 0.58 },
       uOpacity: { value: 1 },
+      uEmber: ember,
       uHaze: { value: DAY_HORIZON.clone() },
       uCumulus: { value: cumulusAtlas() },
     },
@@ -521,7 +578,7 @@ export function createSky(
     fog: false,
   })
   const clouds = new THREE.Mesh(cloudGeo, cloudMat)
-  clouds.renderOrder = 1
+  clouds.renderOrder = -8
   clouds.frustumCulled = false
   scene.add(clouds)
 
@@ -567,7 +624,7 @@ export function createSky(
   })
   const stars = new THREE.Points(starGeo, starMat)
   stars.frustumCulled = false
-  stars.renderOrder = -1
+  stars.renderOrder = -11
   scene.add(stars)
 
   // Soft Milky Way band — only reads on clear nights
@@ -585,7 +642,7 @@ export function createSky(
   })
   const milky = new THREE.Mesh(new THREE.SphereGeometry(4400, 96, 48), milkyMat)
   milky.frustumCulled = false
-  milky.renderOrder = -2
+  milky.renderOrder = -12
   milky.visible = false
   scene.add(milky)
 
@@ -600,6 +657,8 @@ export function createSky(
   const moon = new THREE.Group()
   moon.visible = false
   moon.frustumCulled = false
+  // Three sorts by group first. Keep the moon in the same group order
+  // as the sky so its disc follows the stars and sits behind the clouds.
   moon.renderOrder = 0
 
   const discMat = new THREE.ShaderMaterial({
@@ -612,7 +671,7 @@ export function createSky(
   })
   const disc = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), discMat)
   disc.scale.setScalar(140)
-  disc.renderOrder = 2
+  disc.renderOrder = -9
 
   const haloMat = new THREE.ShaderMaterial({
     uniforms: { uOpacity: { value: 0 } },
@@ -625,7 +684,7 @@ export function createSky(
   })
   const halo = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), haloMat)
   halo.scale.setScalar(420)
-  halo.renderOrder = 1
+  halo.renderOrder = -10
 
   moon.add(halo)
   moon.add(disc)
@@ -707,18 +766,21 @@ export function createSky(
       atmosphere.value.set(day, storm)
       // Warmth peaks with the sun at the horizon and fades either side of it
       const dusk = THREE.MathUtils.clamp(1 - Math.abs(climate.sunElevation - 3) / 15, 0, 1)
+      const elevation = climate.sunElevation
+      ember.value = THREE.MathUtils.smoothstep(elevation, -13, -1)
+        * (1 - THREE.MathUtils.smoothstep(elevation, 6, 22)) * fair
       const night = Math.max(0, 1 - day)
       // The night sky itself — stars, moon, Milky Way — waits until the sun is
       // properly below the horizon rather than fading in at sunset
-      const dark = Math.pow(THREE.MathUtils.clamp((4 - climate.sunElevation) / 16, 0, 1), 1.5)
+      const dark = THREE.MathUtils.smoothstep(-climate.sunElevation, 2, 13)
 
       // Horizon: day → dusk blush → night, then storm greys it out.
       // Floor the night mix so the sky never goes pure black — open ocean
       // at midnight still needs a readable horizon.
       const nightAmt = Math.min(0.9, night)
       scratch.copy(DAY_HORIZON).lerp(NIGHT_HORIZON, nightAmt)
-      scratch.lerp(DUSK_HORIZON, dusk * 0.8)
-      scratch.lerp(STORM_HORIZON, storm * 0.75)
+      scratch.lerp(DUSK_HORIZON, dusk * .8 * fair)
+      scratch.lerp(STORM_HORIZON, storm * .9)
       horizonColor.copy(scratch)
 
       // Physical sky params — storms muddy the air, night drops the scatter
@@ -735,11 +797,12 @@ export function createSky(
       cloudMat.uniforms.uTint.value
         .copy(DAY_CLOUD)
         .lerp(NIGHT_CLOUD, night)
-        .lerp(DUSK_CLOUD, dusk * 0.6 * (1 - storm))
+        .lerp(DUSK_CLOUD, ember.value * .88)
         .lerp(STORM_CLOUD, storm)
       cloudMat.uniforms.uShadow.value
         .copy(DAY_CLOUD_SHADOW)
         .lerp(NIGHT_CLOUD_SHADOW, night)
+        .lerp(DUSK_SHADOW, ember.value)
         .lerp(STORM_CLOUD_SHADOW, storm)
       cloudMat.uniforms.uOpacity.value = THREE.MathUtils.lerp(0.55, 1, Math.max(storm, 1 - day * 0.5))
 
@@ -758,18 +821,17 @@ export function createSky(
       const moonLift = night * (1 - storm * 0.75)
       const dayIntensity = THREE.MathUtils.lerp(0.3, 9.0, Math.pow(sunUp, 1.3)) * (1 - storm * 0.85)
       const nightIntensity = THREE.MathUtils.lerp(0.5, 0.72, fair) * moonLift
-      // Lightning punches the key light and horizon white for a beat
+      // A little cool spill reaches the island from the lit cloud bank.
       const flash = climate.lightning
-      sunLight.intensity = Math.max(dayIntensity, nightIntensity) + flash * 4.2
+      sunLight.intensity = Math.max(dayIntensity, nightIntensity) + flash * 1.75
 
       sunTint.setRGB(1, 0.94, 0.83).lerp(new THREE.Color('#8a9bb8'), night)
+      sunTint.lerp(GRAZING_KEY, ember.value * THREE.MathUtils.smoothstep(elevation, -.5, 4))
       sunTint.lerp(new THREE.Color('#c8d0d6'), storm * 0.5)
       if (flash > 0.05) sunTint.lerp(new THREE.Color('#eef4ff'), Math.min(1, flash * 1.35))
       sunLight.color.copy(sunTint)
 
-      if (flash > 0.05) {
-        horizonColor.lerp(new THREE.Color('#d8e4f4'), Math.min(0.85, flash * 0.9))
-      }
+      horizonColor.lerp(FLASH_HAZE, flash * .13)
       cloudMat.uniforms.uHaze.value.copy(horizonColor)
       seaHaze.value.copy(horizonColor)
 
@@ -786,6 +848,7 @@ export function createSky(
       // Squared, so the sky keeps its colour through the hour after sunrise
       // instead of following `daylight` straight down into night blue
       dayHemiSky.setRGB(0.62, 0.78, 0.91).lerp(new THREE.Color('#1a2838'), night * night)
+      dayHemiSky.lerp(DUSK_SKYLIGHT, ember.value * .5)
       dayHemiSky.lerp(new THREE.Color('#3a4550'), storm * 0.55)
       dayHemiGround.setRGB(0.03, 0.125, 0.17).lerp(new THREE.Color('#0a1218'), night)
       // A squall dims the sun but turns the whole sky into one soft source, so
