@@ -5,7 +5,7 @@
  * went out of the door with a soggy duffel of $2,400,000. The intro is the
  * last sixteen seconds of that, told over the real descent. There is no
  * video: the world is already rendering the drop behind it, so all this file
- * adds is a letterbox, a red wash that was the cockpit a moment ago, a few
+ * adds is a title, a flicker from the cockpit, a few
  * lines of subtitle and a handful of synthesised sounds. It never takes the
  * controls. Everything it puts on screen ignores the pointer except its Skip
  * button, and the canopy flies exactly as it always does underneath.
@@ -33,7 +33,7 @@ const smooth = (a: number, b: number, x: number) => {
  */
 /** Red wash and alarm, from the first frame. */
 const ALARM_END = 3.2
-const TITLE_IN = 1.0
+const TITLE_IN = 0.45
 const TITLE_OUT = 4.9
 /** Static comes up under the last of the title. */
 const RADIO_IN = 4.8
@@ -41,7 +41,6 @@ const RADIO_IN = 4.8
 const CUT = 12.2
 const FINAL_IN = 13.8
 const FINAL_OUT = 15.6
-const BARS_OUT = 15.3
 const END = 16.2
 /** The engine catches for the last time about here. */
 const ENGINE_OUT = 5.2
@@ -123,11 +122,9 @@ function buildOverlay() {
   root.id = 'heist-intro'
   root.innerHTML = `
     <div class="heist-alarm"><div class="heist-alarm-pulse"></div></div>
-    <div class="heist-bar heist-bar-top"></div>
-    <div class="heist-bar heist-bar-bottom"></div>
     <div class="heist-title">
-      <span class="heist-kicker">$2,400,000 · ONE ENGINE · NO PLAN</span>
-      <span class="heist-rule"></span>
+      <h1>Waterworld</h1>
+      <span class="heist-kicker">$2,400,000 <i></i> One engine <i></i> No plan</span>
       <p class="heist-tagline">The getaway had been going well.</p>
     </div>
     <div class="heist-sub" role="status" aria-live="polite">
@@ -191,8 +188,7 @@ export function createHeistIntro(app: HTMLElement, opts: HeistIntroOptions = {})
     ui = buildOverlay()
     app.append(ui.root, ui.skip)
     ui.skip.addEventListener('click', onSkipClick)
-    // Styles are worked out now, so the bars and the wash transition in on the
-    // first update rather than appearing already in place
+    // Establish the initial opacity before the first frame starts the fade.
     void ui.root.offsetWidth
     state = 'playing'
     t = 0
@@ -234,7 +230,6 @@ export function createHeistIntro(app: HTMLElement, opts: HeistIntroOptions = {})
 
   function applyBeats() {
     if (!ui) return
-    ui.root.classList.toggle('heist-bars', t < BARS_OUT)
     ui.root.classList.toggle('heist-alarm-on', t < ALARM_END)
     ui.title.classList.toggle('heist-on', t >= TITLE_IN && t < TITLE_OUT)
     ui.final.classList.toggle('heist-on', t >= FINAL_IN && t < FINAL_OUT)
@@ -729,7 +724,7 @@ void main() {
 
   // Heat runs out with height: quick off the fire, then barely climbing.
   // A squall knocks the top off the column.
-  float top = mix(125.0, 44.0, storm);
+  float top = mix(105.0, 44.0, storm);
   float h = top * (1.0 - exp(-age / mix(34.0, 15.0, storm)));
 
   // Drift is what the wind has done to the puff on its way up. Under the
@@ -747,7 +742,7 @@ void main() {
   float side = sin(born * 0.093 + 1.3) + 0.55 * sin(born * 0.29 + 4.1);
   float along = sin(born * 0.071 + 2.2) + 0.5 * sin(born * 0.23);
   // And each puff's own scatter, wider as the column spreads with height
-  float spread = (0.5 + 0.11 * h) * (1.0 + 1.1 * storm);
+  float spread = (0.6 + 0.085 * h) * (1.0 + 1.1 * storm);
   vec3 jitter = aSeed.yzw * 2.0 - 1.0 + 0.4 * sin(age * vec3(0.37, 0.29, 0.33) + aSeed.yzw * 6.2831);
 
   vec2 across = vec2(-uWind.y, uWind.x);
@@ -756,7 +751,7 @@ void main() {
   vec3 centre = (modelMatrix * vec4(place, 1.0)).xyz;
 
   // Wisps off the fire, broad soft billows at the top
-  float size = (mix(1.8, 9.5, smoothstep(0.0, 60.0, h)) + h * 0.1)
+  float size = (mix(1.6, 6.0, smoothstep(0.0, 60.0, h)) + h * 0.085)
     * (0.5 + 0.5 * smoothstep(0.0, 4.0, age))
     * (0.8 + 0.4 * aSeed.w) * uSize * (1.0 - 0.2 * storm);
 
@@ -779,7 +774,7 @@ void main() {
   float cut = mix(1.0, 0.5, storm);
   alpha *= 1.0 - smoothstep(cut - 0.3, cut, lifeFrac);
   // Dense over the fire, a thin veil once it has spread
-  alpha *= mix(0.5, 0.1, smoothstep(0.0, 105.0, h));
+  alpha *= mix(0.32, 0.045, smoothstep(0.0, 92.0, h));
   // Shredding: in a blow, more and more puffs simply are not there
   float keep = fract(aSeed.y * 7.13 + aSeed.z * 3.71);
   alpha *= mix(1.0, smoothstep(storm * 0.7 - 0.1, storm * 0.7 + 0.1, keep), smoothstep(0.0, 0.2, storm));
@@ -944,7 +939,7 @@ export function createIslandSmoke(scene: THREE.Scene, pos: THREE.Vector3, lowPow
     uWind: { value: wind },
     // Half the puffs on a phone: each one a little larger and denser so the column stays whole
     uSize: { value: lowPower ? 1.2 : 1 },
-    uDensity: { value: lowPower ? 1.3 : 1 },
+    uDensity: { value: lowPower ? 0.73 : 0.5 },
     uLit: { value: new THREE.Color() },
     uShade: { value: new THREE.Color() },
     uGlow: { value: new THREE.Color() },

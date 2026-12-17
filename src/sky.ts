@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { Sky } from 'three/addons/objects/Sky.js'
 import type { Climate } from './climate'
+import { cumulusAtlas, cumulusLighting } from './cumulus'
 
 export type SkyRig = {
   sky: Sky
@@ -47,8 +48,12 @@ uniform vec3 uHaze;
 
 varying vec3 vDir;
 
+${cumulusLighting}
+
 float hash(vec2 p) {
-  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+  vec3 q = fract(p.xyx * vec3(0.1031, 0.1030, 0.0973));
+  q += dot(q, q.yzx + 33.33);
+  return fract((q.x + q.y) * q.z);
 }
 
 float noise(vec2 p) {
@@ -64,90 +69,76 @@ float noise(vec2 p) {
 
 float fbm(vec2 p) {
   float v = 0.0;
-  float a = 0.55;
+  float a = 0.52;
   for (int i = 0; i < 5; i++) {
     v += a * noise(p);
-    p = p * 2.07 + vec2(31.4, 7.7);
-    a *= 0.52;
+    p = mat2(1.74, 1.19, -1.19, 1.74) * p + vec2(3.4, 7.7);
+    a *= 0.5;
   }
   return v;
 }
 
+// Two distant rows sit on different condensation levels. Tile selection wraps
+// around north and each small tower tapers back to the clear sky at its edges.
+vec4 bank(float longitude, float cells, float floorY, float lift, vec3 dir,
+          float side, float forward, float storm) {
+  float p = longitude * cells;
+  float id = mod(floor(p), cells);
+  float h = hash(vec2(id + 7.0, cells * 3.3));
+  float height = lift * (0.58 + 0.77 * h);
+  vec2 uv = vec2(fract(p), (dir.y - floorY) / height + 0.15);
+  float tile = mod(id * 3.0 + cells + floor(h * 4.0), 8.0);
+  float mirror = h > 0.5 ? 1.0 : -1.0;
+  uv.x = (uv.x - 0.5) * mirror + 0.5;
+  vec4 density = texture2D(uCumulus, cloudUV(clamp(uv, 0.0, 1.0), tile));
+  float weight = smoothstep(0.0, 0.07, uv.y) * (1.0 - smoothstep(0.94, 1.0, uv.y));
+  weight *= smoothstep(0.0, 0.03, min(uv.x, 1.0 - uv.x));
+  float activity = smoothstep(0.24, 0.52, hash(vec2(id, cells + 4.7)) + storm * 0.45);
+  // Isolated high towers, a more continuous line of distant clouds below.
+  if (cells > 16.0) activity = mix(0.28 + 0.38 * hash(vec2(id, 0.25)), 1.0, activity);
+  vec3 col = shadeCumulus(density, uv.y, side * mirror, forward, uSunDir,
+                          uShadow * 1.65, uTint * (2.06 - 1.08 * storm));
+  col = mix(col, uHaze, 0.38 * (1.0 - smoothstep(0.0, 0.15, dir.y)));
+  return vec4(col, density.a * weight * activity);
+}
+
 void main() {
   vec3 d = normalize(vDir);
-  if (d.y < -0.01) discard;
+  if (d.y < 0.0) discard;
+  float storm = 1.0 - smoothstep(0.13, 0.56, uCover);
+  float sun = max(dot(d, uSunDir), 0.0);
 
-  // Project the dome onto a plane so clouds stretch toward the horizon
-  vec2 uv = d.xz / (d.y + 0.16);
-  vec2 drift = vec2(uTime * 0.0045, uTime * 0.0026);
+  // A distant veil of sheared ice, then a lower, denser deck as a front moves in.
+  vec2 uv = d.xz / (d.y + 0.15);
+  vec2 drift = vec2(0.0034, 0.0021) * uTime;
+  vec2 wind = mat2(0.8, -0.6, 0.6, 0.8) * (uv - drift);
+  float sheet = fbm(uv * 1.16 - drift);
+  float strands = fbm(wind * vec2(0.82, 4.8) + vec2(0.3, sheet * 2.25) + drift * 0.45);
+  float fibres = smoothstep(0.44, 0.81, strands) * smoothstep(0.29, 0.75, sheet);
+  float deck = smoothstep(uCover, uCover + 0.16, sheet * 0.75 + strands * 0.25);
+  float alpha = max(0.52 * fibres, deck * mix(0.22, 1.0, storm)) * uOpacity;
+  alpha *= smoothstep(0.0, mix(0.17, 0.132, storm), d.y);
+  vec3 col = mix(uShadow, uTint, max(0.0, 0.76 - storm * (0.08 + 0.84 * sheet)));
+  col += uTint * pow(sun, 6.0) * (1.0 - storm) * 0.68;
 
-  float shape = fbm(uv * 1.05 + drift);
-  float detail = fbm(uv * 2.6 - drift * 1.7);
-  float mask = shape * 0.75 + detail * 0.25;
-
-  float cover = smoothstep(uCover, uCover + 0.22, mask);
-  float wispy = smoothstep(uCover - 0.12, uCover + 0.35, mask);
-
-  float sun = max(dot(d, normalize(uSunDir)), 0.0);
-  float rim = pow(1.0 - cover, 2.0);
-  vec3 col = mix(uShadow, uTint, cover);
-  col += uTint * pow(sun, 6.0) * 0.55;
-  col += vec3(1.0, 0.93, 0.82) * rim * pow(sun, 3.0) * 0.35;
-
-  float horizonFade = smoothstep(0.02, 0.28, d.y);
-  float topFade = 1.0 - smoothstep(0.7, 1.0, d.y) * 0.35;
-  // Soften cover edges so night cloud banks don't read as hard meridians
-  float edge = smoothstep(0.0, 0.35, cover) * (1.0 - smoothstep(0.75, 1.0, cover));
-  float alpha = mix(wispy * 0.4, cover, 0.7) * horizonFade * topFade * 0.85 * uOpacity;
-  alpha *= 0.75 + edge * 0.35;
-
-  // Distant cumulus sitting on the sea. The deck above thins to nothing at
-  // the horizon, which left the sea line a bare ruled edge; real weather piles
-  // up out there. Heights are read off a ring in noise space so the bank has
-  // no seam, and its tops billow; the base melts into the horizon haze.
-  if (d.y < 0.13) {
-    vec2 ring = normalize(d.xz + vec2(1e-5));
-    vec2 slow = vec2(uTime * 0.0007, 0.0);
-    // Where along the horizon there is a bank at all, and how tall it stands
-    float stack = smoothstep(0.42, 0.78, fbm(ring * 2.2 + slow));
-    // Stormy skies close the gaps
-    stack = max(stack, (0.62 - uCover) * 1.4);
-    float billow = fbm(ring * 11.0 + vec2(d.y * 38.0, -d.y * 21.0) + slow * 3.0);
-    float top = (0.012 + 0.075 * stack) * (0.55 + 0.9 * billow);
-    float bank = 1.0 - smoothstep(top - 0.02, top, d.y);
-    bank *= smoothstep(0.0, 0.03, top - 0.006);
-    // Lit tops, shaded hazy bases, a warm rim when the sun is low behind them
-    float lift = clamp(d.y / max(top, 0.001), 0.0, 1.0);
-    // Kept close to the deck's lit colour: a grey bank on the sea line reads
-    // as a far coast, and there is no other land out there to find
-    vec3 bankCol = mix(mix(uShadow, uTint, 0.7), uTint * 1.05, lift);
-    bankCol += uTint * pow(sun, 8.0) * 0.6 * (1.0 - lift * 0.5);
-    float bankA = bank * mix(0.22, 0.8, smoothstep(0.0, 0.6, lift)) * uOpacity;
-    // The base thins to nothing at the sea line, where the dome takes over
-    bankA *= smoothstep(0.0, 0.012, d.y);
-    // Over the deck, under its alpha — the bank is further away
-    float outA = alpha + bankA * (1.0 - alpha);
-    col = (col * alpha + bankCol * bankA * (1.0 - alpha)) / max(outA, 0.001);
-    alpha = outA;
+  // Composite in premultiplied light. A thin veil brightens the air at
+  // the horizon while the water below it still has a visible edge.
+  float haze = (1.0 - smoothstep(0.0, 0.044, d.y)) * 0.44;
+  vec3 mist = uHaze * 1.14 + uTint * (0.16 + 0.16 * sun);
+  vec4 cloud = vec4(col * alpha + mist * haze * (1.0 - alpha), alpha + haze * (1.0 - alpha));
+  if (d.y < 0.32) {
+    float longitude = atan(d.x, d.z) * 0.15915494 + 0.5;
+    float side = dot(normalize(vec2(-d.z, d.x)), uSunDir.xz);
+    vec4 low = bank(longitude + 0.027 + uTime * 0.000048, 19.0, 0.002, 0.094, d, side, sun, storm);
+    vec4 high = bank(longitude + 0.032 + uTime * 0.000083, 12.0, 0.032, 0.217, d, side, sun, storm);
+    float open = 1.0 - storm * 0.88;
+    low.a *= 0.85 * open * smoothstep(0.0, 0.025, d.y);
+    high.a *= 0.94 * open * smoothstep(0.015, 0.092, d.y);
+    cloud = mix(cloud, vec4(low.rgb, 1.0), low.a);
+    cloud = mix(cloud, vec4(high.rgb, 1.0), high.a);
   }
 
-  // Marine haze. The sky dome has its own idea of what colour the horizon is,
-  // the sea beyond the last swell has another, and where they disagree the
-  // sea line is a ruled edge. A thin band of the shared horizon colour over
-  // the lowest few degrees of sky is what real air does there, and brings
-  // the two to the same value at the seam.
-  float haze = (1.0 - smoothstep(0.0, 0.06, d.y)) * 0.62;
-  float hazeA = alpha + haze * (1.0 - alpha);
-  col = (col * alpha + uHaze * haze * (1.0 - alpha)) / max(hazeA, 0.001);
-  alpha = hazeA;
-  // This shell stops at the horizon. Below it the sea writes depth, and a
-  // haze drawn here was cut off along the circle where the shell meets the
-  // water: from the air, a ruled white line with flat blue under it. The sky
-  // dome carries the haze on down from here instead (see belowSea there).
-  alpha *= step(0.0, d.y);
-
-  gl_FragColor = vec4(col, alpha);
-
+  gl_FragColor = vec4(cloud.rgb / max(0.0001, cloud.a), cloud.a);
   #include <tonemapping_fragment>
   #include <colorspace_fragment>
 }
@@ -369,6 +360,7 @@ export function createSky(
   sky.frustumCulled = false
   scene.add(sky)
 
+  const atmosphere = { value: new THREE.Vector2(1, 0) }
   const u = sky.material.uniforms
   u['turbidity'].value = 1.8
   u['rayleigh'].value = 1.55
@@ -391,20 +383,79 @@ export function createSky(
   // photographed sky sits, and the zenith gets to stay blue.
   sky.material.onBeforeCompile = (shader) => {
     shader.uniforms.uSkyScale = skyScale
+    shader.uniforms.uCloudTint = cloudMat.uniforms.uTint
+    shader.uniforms.uDriftTime = cloudMat.uniforms.uTime
+    shader.uniforms.uAtmosphere = atmosphere
     shader.uniforms.uSeaFar = seaFar
     shader.uniforms.uSeaHaze = seaHaze
     shader.fragmentShader = shader.fragmentShader
-      .replace('void main() {', 'uniform float uSkyScale;\nuniform vec3 uSeaFar;\nuniform vec3 uSeaHaze;\nvoid main() {')
+      .replace('void main() {', `uniform float uSkyScale;
+        uniform float uDriftTime;
+        uniform vec3 uCloudTint;
+        uniform vec2 uAtmosphere;
+        uniform vec3 uSeaFar;
+        uniform vec3 uSeaHaze;
+        void main() {`)
       .replace(
         'gl_FragColor = vec4( texColor, 1.0 );',
-        // Above the horizon: the sky. Below it: the cloud shell's haze carried
-        // on through the sea line at the same strength (0.62, see cloudFragment),
-        // then deepening to the far sea's colour as the line of sight dips,
+        // Above the horizon, air scatter. Below, a darker band beyond the
+        // last meshed wave. Retain a thin edge between water and atmosphere,
+        // deepening to the far sea colour as the line of sight dips
         // by the rule the ocean mesh uses for its own far water (ocean.ts).
-        `float skyY = normalize(vWorldPosition - cameraPosition).y;
-        vec3 skyCol = texColor * uSkyScale;
-        vec3 seaLine = mix(skyCol, uSeaHaze, 0.62);
-        vec3 belowCol = mix(seaLine, uSeaFar, smoothstep(0.0, 0.11, -skyY));
+        `float skyY = direction.y;
+        // Keep the Preetham angular response, reserving the HDR headroom
+        // for the solar disc. An unbounded scattering lobe turns the lower
+        // sky into a broad white sheet when we look towards a low sun.
+        float air = pow(clamp(1.0 - max(0.0, skyY), 0.0, 1.0), 5.8);
+        float facing = max(cosTheta, 0.0);
+        float sunY = vSunDirection.y;
+        float day = uAtmosphere.x;
+        float storm = uAtmosphere.y;
+        float golden = (1.0 - smoothstep(0.03, 0.49, sunY)) * smoothstep(-0.20, 0.05, sunY);
+        vec3 seaSky = mix(vec3(0.037, 0.188, 0.47), vec3(0.295, 0.70, 1.12), air);
+        seaSky *= mix(vec3(0.65, 0.60, 0.53), vec3(1.0), day);
+        vec3 scatter = texColor * uSkyScale;
+        scatter /= 1.0 + dot(scatter, vec3(0.29, 0.59, 0.12)) * 0.92;
+        vec3 skyCol = mix(scatter, seaSky, 0.75);
+        skyCol = mix(vec3(0.001, 0.004, 0.012) * (1.0 + air), skyCol, day);
+        vec3 amber = vec3(1.0, 0.48, 0.17);
+        skyCol += amber * golden * (0.12 + 0.72 * air) * (0.24 + 0.92 * pow(facing, 3.0));
+        skyCol = mix(skyCol, uSeaHaze * (0.6 + 0.6 * air), storm * 0.92);
+        vec3 sunHue = mix(vec3(1.0, 0.46, 0.17), vec3(1.0, 0.95, 0.86), smoothstep(0.0, 0.42, sunY));
+        float aureole = 0.48 * pow(facing, 24.0) + 1.32 * pow(facing, 144.0) + 3.2 * pow(facing, 1200.0);
+        float direct = smoothstep(-0.02, 0.1, sunY) * (1.0 - storm);
+        skyCol += sunHue * direct * (aureole + 22.0 * sundisc);
+        vec3 seaLine = mix(uSeaFar, uSeaHaze, 0.42);
+        vec3 belowCol = mix(seaLine, uSeaFar, smoothstep(0.0, 0.080, -skyY));
+        // Beyond the last ripple of the ocean mesh, the trade wind still
+        // darkens patches of the sea. Project them onto the same water plane
+        // so they stay anchored as we fly over. Fade the tightest scales
+        // before a pixel's footprint becomes larger than a patch.
+        float dip = -skyY;
+        if (cameraPosition.y > 25.0 && dip > 0.002 && dip < 0.30) {
+          float weight = smoothstep(25.0, 140.0, cameraPosition.y)
+                       * smoothstep(0.006, 0.045, dip)
+                       * (1.0 - smoothstep(0.18, 0.30, dip));
+          vec2 seaPos = cameraPosition.xz + direction.xz * (cameraPosition.y / dip);
+          vec2 wind = mat2(0.83, -0.56, 0.56, 0.83) * seaPos;
+          vec2 eddy = wind * vec2(0.00080, 0.00136) - vec2(0.0023, 0.00037) * uDriftTime;
+          float broad = noise(eddy);
+          float flake = noise(eddy * 3.5 + broad * 1.74);
+          float riffle = noise(eddy * vec2(8.0, 11.0) + 2.96 * flake);
+          float distant = noise(eddy * vec2(22.0, 31.0) + 3.52 * riffle);
+          float strength = (broad - 0.50) * 0.17
+            + (flake - 0.50) * 0.15 * smoothstep(0.013, 0.061, dip)
+            + (riffle - 0.50) * 0.13 * smoothstep(0.032, 0.104, dip)
+            + (distant - 0.50) * 0.16 * smoothstep(0.054, 0.135, dip);
+          belowCol *= 1.0 + weight * (strength * vec3(1.24, 0.96, 0.77) -
+            vec3(0.34, 0.13, 0.02) * smoothstep(0.012, 0.185, dip));
+        }
+        // Carry the mist on the dome down by a few pixels, avoiding a
+        // staircase as the parachute rolls and the horizon turns diagonal.
+        vec3 mist = uSeaHaze * 1.14 + uCloudTint * (0.16 + 0.16 * facing);
+        float salt = smoothstep(25.0, 160.0, cameraPosition.y) * (1.0 - smoothstep(0.0, 0.067, dip));
+        belowCol = mix(belowCol, mist, salt * (0.31 + 0.22 * facing));
+        belowCol = mix(belowCol, mix(skyCol, mist, 0.44), smoothstep(-0.006, 0.0, skyY));
         gl_FragColor = vec4(skyY < 0.0 ? belowCol : skyCol, 1.0);`,
       )
   }
@@ -460,6 +511,7 @@ export function createSky(
       uCover: { value: 0.58 },
       uOpacity: { value: 1 },
       uHaze: { value: DAY_HORIZON.clone() },
+      uCumulus: { value: cumulusAtlas() },
     },
     vertexShader: cloudVertex,
     fragmentShader: cloudFragment,
@@ -596,10 +648,10 @@ export function createSky(
   const lightRight = new THREE.Vector3()
   const lightUp = new THREE.Vector3()
   const worldUp = new THREE.Vector3(0, 1, 0)
-  const texel = (shadowExtent * 2) / shadowSize
 
   function focusShadow(x: number, y: number, z: number) {
     if (!sunLight.castShadow) return
+    const texel = (sunLight.shadow.camera.right * 2) / shadowSize
     focusPoint.set(x, y, z)
     // Build the light's screen basis and round the focus onto its texel grid.
     // Without this the shadow map resamples the world every frame and every
@@ -652,6 +704,7 @@ export function createSky(
       const day = climate.daylight
       const storm = climate.storm
       const fair = climate.fair
+      atmosphere.value.set(day, storm)
       // Warmth peaks with the sun at the horizon and fades either side of it
       const dusk = THREE.MathUtils.clamp(1 - Math.abs(climate.sunElevation - 3) / 15, 0, 1)
       const night = Math.max(0, 1 - day)

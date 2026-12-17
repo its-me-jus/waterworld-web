@@ -454,7 +454,13 @@ body.touch-ui .ww-gesture-rail kbd, body.touch-ui .ww-interact-key { display: no
 }
 @media (max-width: 600px) {
   .ww-dock { --shade-w: 135%; column-gap: 0; }
-  .ww-encounters .ww-heist { gap: 0 0.6rem; padding-inline: 0.9rem; }
+  .ww-encounters .ww-heist { gap: 0 0.55rem; padding-inline: 0.78rem; }
+  .ww-heist strong { font-size: clamp(.8rem, 4.15vw, 1.02rem); }
+  .ww-heist .ww-notes-label { letter-spacing: .12em; }
+  @media (max-width: 350px) {
+    .ww-encounters .ww-heist { gap: 0 0.3rem; padding-inline: .58rem; max-width: calc(100vw - 9.6rem); }
+    .ww-heist .ww-notes-label { font-size: .5rem; letter-spacing: .06em; }
+  }
   .ww-encounter-heading strong { font-size: 1.55rem; }
   .ww-caption { font-size: 0.93rem; }
   .ww-voice.is-line { font-size: 1.24rem; }

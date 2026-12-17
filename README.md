@@ -77,6 +77,11 @@ npm install
 npm run dev
 ```
 
+For a single file to open in Chrome, run `npm run build:offline` and open
+`review/WaterWorld-Island.html`. It includes the models, clouds, recorded
+voices and sound effects. Islanders use the built-in dialogue. This preview
+is separate from the normal web build.
+
 ## Dev
 
 - `?quality=full|light|auto` picks the island budget for one load;
@@ -89,6 +94,9 @@ npm run dev
 - `node scripts/check-coastmesh.mjs` — checks tidal-band surface accuracy,
   upward face winding, finite normals and bounded phone/desktop geometry.
   Uses Node's built-in TypeScript support (Node 22.18+).
+- `node scripts/check-arrival.mjs` - starts a temporary local server and checks
+  the approach, touch controls, intro layout and landing in Chrome. Set
+  `CHROME_PATH` if Chrome is outside the default Windows install folder.
 - `npm run shot` — headless vantage points into `shots/`, fails loudly on
   console or shader errors. Needs `npm run dev` running.
   `SHOT_BASE=http://localhost:5174` follows the dev server if it moved port;

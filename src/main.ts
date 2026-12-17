@@ -12,11 +12,13 @@ import { createTouchControls } from './controls'
 import { createHud } from './hud'
 import { createInputState, isLowPowerDevice, preferTouchUI } from './input'
 import { createIsland } from './island'
+import { addRidge } from './ridge'
+import { addPalms } from './palms'
 import { createLittoral } from './littoral'
 import { createLagoonLife } from './lagoon'
 import { createOcean } from './ocean'
 import { createParachute } from './parachute'
-import { bindKeyboardMouse, createPlayer, updatePlayer, type PlayerFrame } from './player'
+import { applyTouchLook, bindKeyboardMouse, createPlayer, updatePlayer, type PlayerFrame } from './player'
 import { createPostChain } from './post'
 import { DETAIL_LAYER, createGovernor, quality } from './quality'
 import { createReefWreck } from './reefwreck'
@@ -35,6 +37,7 @@ import { applyStormToWaves, oceanState, sampleOcean, setShelter, shelterAt } fro
 import { createWreck } from './wreck'
 import { createWorldControls, readDestination, type Destination } from './world-controls'
 import { createHeistIntro, createIslandSmoke } from './story/heist-intro'
+import { createFlyby } from './story/floatplane'
 import { createHeistProps } from './story/cash-bag'
 import { createTribeSim } from './tribe/tribe-sim'
 import { createIslandSound } from './tribe/tribe-sound'
@@ -179,6 +182,7 @@ const island = createIsland(scene, {
   bigScreen: quality().bigScreen,
   hazeColor: skyRig.horizonColor,
 })
+const sceneryReady = Promise.all([addRidge(island, lowPower), addPalms(island, lowPower)])
 
 const footprints = createFootprints(scene, island.sandHeightAt, lowPower)
 
@@ -217,6 +221,7 @@ setShelter(island.centre.x, island.centre.z, 430, 800)
 // Real water depth over the island's own terrain grid — the shallows colour,
 // the soft waterline and the surf lines all read it
 oceanMat.uniforms.uSeabed.value = island.seabed.texture
+oceanMat.uniforms.uTidalSteps.value = island.seabed.fine
 ;(oceanMat.uniforms.uSeabedRect.value as THREE.Vector4).copy(island.seabed.rect)
 ;(oceanMat.uniforms.uSeabedRange.value as THREE.Vector2).copy(island.seabed.range)
 
@@ -255,7 +260,7 @@ const num = (key: string, fallback: number) =>
 const flyLift = import.meta.env.DEV ? num('fly', 0) : 0
 
 const climate = createClimate({
-  hour: num('hour', 9.5),
+  hour: num('hour', 8.65),
   storm: params.has('storm') ? Number(params.get('storm')) : undefined,
 })
 
@@ -443,13 +448,21 @@ const chute = createParachute(scene)
 // the open sea, high enough that the island is a shape and not yet a place.
 const coveBeach = island.shore.length > 0 ? island.shore[0] : island.centre
 const outward = new THREE.Vector2(coveBeach.x - island.centre.x, coveBeach.z - island.centre.z).normalize()
+// At 10.5 m/s forward and 4.3 down, trim covers about 700 m before
+// touchdown. The dry strip is 25 m seaward of the cove marker.
+const runIn = 725
 const chuteStart = {
-  x: coveBeach.x + outward.x * 600,
-  z: coveBeach.z + outward.y * 600,
+  x: coveBeach.x + outward.x * runIn,
+  z: coveBeach.z + outward.y * runIn,
   altitude: num('alt', 290),
+  pitch: -0.204,
   // Facing the beach: forward is (-sin yaw, -cos yaw)
   yaw: Math.atan2(outward.x, outward.y),
 }
+let trimPitch = chuteStart.pitch
+let followApproach = wantChute
+const flyby = wantChute && chuteStart.altitude >= 200 && !reducedMotion && !film.on
+  ? createFlyby(scene, chuteStart) : null
 
 /** What you face when the drop is skipped. */
 const skipLookAt = { x: reefWreck.group.position.x, z: reefWreck.group.position.z }
@@ -463,7 +476,7 @@ function spawn() {
   player.y = sampleOcean(player.x, player.z, 0).y + (depth > 0 ? -depth : 1.5)
   if (depth > 0) player.pitch = 0.5
   player.pitch = num('pitch', player.pitch)
-  if (wantChute) chute.begin(player, { ...chuteStart, pitch: -0.12 }, 0)
+  if (wantChute) chute.begin(player, chuteStart, 0)
 }
 spawn()
 
@@ -504,12 +517,14 @@ function landOnBeach() {
   player.speed = 0
   player.fallFrom = null
   player.roll = 0
-  // Face the wreck: out to sea, the way you would have come in
+  // Keep the wreck to the left of centre with the leaning palms framing
+  // it on the right. A portrait phone sees a narrower slice of the cove.
   const toWreck = Math.atan2(-(skipLookAt.x - x), -(skipLookAt.z - z))
-  player.yaw = toWreck
-  player.pitch = 0.02
+  const portrait = THREE.MathUtils.smoothstep(1 / camera.aspect, 0.84, 1.9)
+  player.yaw = toWreck - 0.13 - portrait * 0.13
+  player.pitch = 0.026 + portrait * 0.08
   saidShore = true
-  hud.whisper('You step onto the sand. A ship lies broken on the reef, just offshore.', true)
+  hud.whisper('A ship lies broken on the reef.', true)
 }
 function cutAwayToBeach() {
   if (!chute.active) return
@@ -707,7 +722,6 @@ const heistIntro = createHeistIntro(app, {
   enabled: wantChute && !film.on,
   getAltitude: () => (chute.active ? chute.height : 0),
   onSkip: () => void oceanAudio.unlock(),
-  onDone: () => arrival.begin(),
 })
 
 const timer = new THREE.Timer()
@@ -835,7 +849,9 @@ interactionUI = film.on ? null : createInteractionUI(app, {
     heave = 0
     envTimer = 0
     Object.assign(player, createPlayer(), { unlocked: document.pointerLockElement === renderer.domElement })
-    chute.begin(player, { ...chuteStart, pitch: -0.12 }, timer.getElapsed())
+    chute.begin(player, chuteStart, timer.getElapsed())
+    trimPitch = chuteStart.pitch
+    followApproach = true
     skipChute.hidden = false
     hud.whisper('New drop. Same soggy duffel.', true)
   },
@@ -914,15 +930,28 @@ function spawnBubble() {
   window.setTimeout(() => b.remove(), 4200)
 }
 
-/**
- * Portrait phones are extremely narrow — a fixed vertical FOV crops the view to
- * a letterbox slit. Widen vertically until the horizontal FOV stays playable.
- */
+// The long lens at the top of the glide puts the ridge and reef in the
+// same shot. Widen it progressively before the player needs to land.
+let walkingFov = 66
+let approachFov = 46
+function setLens() {
+  const glide = chute.active && !film.pose && !reducedMotion
+    ? THREE.MathUtils.smoothstep(player.y, 86, 265) : 0
+  const lens = THREE.MathUtils.lerp(walkingFov, approachFov, glide)
+  if (Math.abs(camera.fov - lens) > 0.0001) {
+    camera.fov = lens
+    camera.updateProjectionMatrix()
+  }
+}
+
 function applyView() {
   const aspect = window.innerWidth / window.innerHeight
   camera.aspect = aspect
   const needed = 2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(74) / 2) / aspect)
-  camera.fov = THREE.MathUtils.clamp(THREE.MathUtils.radToDeg(needed), 66, 96)
+  walkingFov = THREE.MathUtils.clamp(THREE.MathUtils.radToDeg(needed), 66, 96)
+  const fit = 2 * Math.atan(Math.tan(THREE.MathUtils.degToRad(47) / 2) / aspect)
+  approachFov = THREE.MathUtils.clamp(THREE.MathUtils.radToDeg(fit), 42, 100)
+  setLens()
   camera.updateProjectionMatrix()
 }
 
@@ -1091,6 +1120,18 @@ function frame() {
   }
   if (chute.active || player.mode !== 'walk') playerCrouched = false
   const bagMods = heistProps.getMovementModifiers()
+  // Looking around under the canopy is independent of steering it.
+  if (chute.active) {
+    applyTouchLook(player, input)
+    // Ease the pilot's gaze from the distant reef to the treeline by the
+    // time the sand reaches their feet. Any user look takes over for good.
+    if (player.pitch !== trimPitch || Math.abs(input.lookDeltaX) > .01 ||
+        Math.abs(player.yaw - chuteStart.yaw) > .002 || reducedMotion || film.on) followApproach = false
+    if (followApproach) {
+      trimPitch = THREE.MathUtils.lerp(.145, chuteStart.pitch, THREE.MathUtils.smoothstep(player.y, 7, 65))
+      player.pitch = trimPitch
+    }
+  }
   const flight = chute.update(dt, t, player, camera, input, groundAt)
   if (flight?.touchdown) touchdown(flight.touchdown)
   const view: PlayerFrame = flight ? flight.frame : updatePlayer(
@@ -1101,12 +1142,12 @@ function frame() {
   // Retain the physical sea but honour a request for a steady head and horizon.
   if (reducedMotion && !film.pose) {
     camera.rotation.z = 0
-    if (!flight) {
-      camera.position.set(player.x, player.y, player.z)
-      camera.rotation.x = player.pitch
-    }
+    camera.position.set(player.x, player.y, player.z)
+    camera.rotation.x = player.pitch
   }
   chute.animate(dt, weather.daylight)
+  flyby?.(dt, chute.active && !reducedMotion)
+  setLens()
   // The wind in the lines, for the sound
   oceanAudio.setWindRush(chute.rush)
   skipChute.hidden = !chute.active
@@ -1216,6 +1257,13 @@ function frame() {
   if (film.on) swimmer.setHidden(true)
 
   skyRig.update(t, weather)
+  // Low morning sunlight still reaches the ridge while the coves are in
+  // blue skylight. The effect fades in a squall or as the sun climbs.
+  const grazing = weather.daylight * (1 - weather.storm) *
+    (1 - THREE.MathUtils.smoothstep(weather.sunElevation, 19, 44))
+  skyRig.sunLight.intensity *= 1 + 0.38 * grazing
+  skyRig.sunLight.color.g *= 1 - 0.045 * grazing
+  skyRig.sunLight.color.b *= 1 - 0.14 * grazing
   // Keep every sky layer centred on the eye — an XZ-only follow left the
   // Preetham box a couple of metres low and one face could read as a slab.
   const cx = camera.position.x
@@ -1262,7 +1310,6 @@ function frame() {
   const seaStep = (OCEAN_SIZE / OCEAN_SEGMENTS) * seaScale
   ocean.position.x = Math.round(camera.position.x / seaStep) * seaStep
   ocean.position.z = Math.round(camera.position.z / seaStep) * seaStep
-  island.setHaze(skyRig.horizonColor)
   // A dead calm looks like a screenshot, so the trade wind never quite stops;
   // a squall roughly triples it.
   // The leaf backlight has to fade with the sun, and `sunLight.color` is only
@@ -1339,8 +1386,11 @@ function frame() {
   // of the air between you and the island is above it, and at sea-level
   // density the whole drop was a white wash
   const hazeThin = THREE.MathUtils.smoothstep(camera.position.y, 25, 220)
-  airFog.density *= 1 - 0.65 * hazeThin
-  island.setHaze(skyRig.horizonColor, 1 - 0.55 * hazeThin)
+  // At 900 m the old exponential fog replaced half the forest colour
+  // with the sky. Keep a veil in front of the peak, clear the near shore.
+  const dryAir = THREE.MathUtils.smoothstep(eyeHeight, 12, 185) * (1 - weather.storm * 0.49)
+  airFog.density *= 1 - 0.865 * dryAir
+  island.setHaze(skyRig.horizonColor, 1 - 0.798 * dryAir)
   // Matches the ocean's own far colour at this height (ocean.ts)
   skyRig.seaFar
     .copy(skyRig.horizonColor)
@@ -1374,12 +1424,12 @@ function frame() {
     post.grade.vignette = 0.24 + murk * 0.14
     scene.environmentIntensity = 0.06
   } else {
-    post.grade.bloom = 0.34 + weather.daylight * 0.3 + dusk * 0.22 - weather.storm * 0.18
-    post.grade.lift.setRGB(0.05, 0.1, 0.18).lerp(duskLift, dusk * 0.7)
+    post.grade.bloom = 0.30 + weather.daylight * 0.14 + dusk * 0.22 - weather.storm * 0.14
+    post.grade.lift.setRGB(0.035, 0.075, 0.112).lerp(duskLift, dusk * 0.7)
     post.grade.gain.setRGB(1, 0.97, 0.9).lerp(duskGain, dusk).lerp(stormGain, weather.storm * 0.8)
-    post.grade.contrast = 0.16 + weather.storm * 0.05
-    post.grade.saturation = 1.12 + dusk * 0.1 - weather.storm * 0.2
-    post.grade.vignette = 0.26 + weather.storm * 0.12 + (1 - weather.daylight) * 0.08
+    post.grade.contrast = 0.17 + weather.storm * 0.05
+    post.grade.saturation = 1.11 + dusk * 0.1 - weather.storm * 0.2
+    post.grade.vignette = 0.19 + weather.storm * 0.12 + (1 - weather.daylight) * 0.08
     // The probe is a picture of the sky, so most of the dimming happens on its
     // own — after dark the cube it samples is dark. Scaling hard by daylight on
     // top of that squares the falloff and drops the whole shaded side of the
@@ -1390,7 +1440,7 @@ function frame() {
     // the only thing lighting the half of the island the sun has left.
     const lowSun = THREE.MathUtils.clamp(1 - Math.abs(weather.sunElevation - 6) / 22, 0, 1)
     scene.environmentIntensity =
-      (0.24 + weather.daylight * 0.22 + lowSun * lowSun * 0.5) * (1 - weather.storm * 0.25)
+      (0.24 + weather.daylight * 0.29 + lowSun * lowSun * 0.5) * (1 - weather.storm * 0.25)
   }
   skyRig.sky.visible = !underwater
   skyRig.clouds.visible = !underwater
@@ -1613,7 +1663,21 @@ function frame() {
     markShadowCasters(scene)
     shadowScanTimer = 1.5
   }
-  skyRig.focusShadow(camera.position.x, Math.max(view.groundY, 0), camera.position.z)
+  // Over open ocean the player's own shadow box is empty. Give it to the
+  // island while high, then bring it back to the player on final approach.
+  const wide = lowPower || !chute.active || film.pose ? 0 : THREE.MathUtils.smoothstep(eyeHeight, 75, 180)
+  const shadowCam = skyRig.sunLight.shadow.camera
+  const extent = (lowPower ? 52 : 80) + wide * 232
+  if (extent !== shadowCam.right) {
+    shadowCam.left = shadowCam.bottom = -extent
+    shadowCam.right = shadowCam.top = extent
+    shadowCam.updateProjectionMatrix()
+  }
+  skyRig.focusShadow(
+    THREE.MathUtils.lerp(cx, island.centre.x, wide),
+    THREE.MathUtils.lerp(Math.max(view.groundY, 0), 72, wide),
+    THREE.MathUtils.lerp(cz, island.centre.z, wide),
+  )
 
   let renderCamera = camera
   if (showDiver) {
@@ -1682,6 +1746,9 @@ performance.mark('ww:built')
  * world is simply there.
  */
 async function start() {
+  // Start the transfer before procedural dressing. On a slow connection
+  // the base summit remains playable while the mesh finishes streaming.
+  await Promise.race([sceneryReady, new Promise(resolve => window.setTimeout(resolve, 3200))])
   if (visitorBoot) {
     // Materials are compiled for the ambient light they will be drawn with,
     // so the sky has to be in the probe before they are
@@ -1696,7 +1763,6 @@ async function start() {
   captureEnv()
   frame()
   heistIntro.start()
-  if (!heistIntro.playing) arrival.begin()
   // Two frames, so the first picture (and the shadow shaders it compiles) is behind the card
   requestAnimationFrame(() =>
     requestAnimationFrame(() => {

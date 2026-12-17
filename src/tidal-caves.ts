@@ -1,6 +1,8 @@
 import * as THREE from 'three'
 import { buildRockSurface, noise3, reefLife, reefRockMaterial, smoothUnion } from './reefrock'
 import { createCaveLife } from './cave-life'
+import { dressOutcrop, fractureBasalt } from './tidal-basalt'
+import { DETAIL_LAYER } from './quality'
 
 // On the seaward side of the landing reef. The island's seabed here lies below
 // both galleries, so the tide can run all the way through the two pools.
@@ -187,8 +189,8 @@ const fracture = new THREE.Color('#a0998f')
 const seam = new THREE.Color('#cdad84')
 const moss = new THREE.Color('#6d7847')
 /** The rock in the air: dark where it is steep and sheltered, bleached where sun and salt work on it. */
-const darkBasalt = new THREE.Color('#47433e')
-const bleached = new THREE.Color('#8a8272')
+const darkBasalt = new THREE.Color('#35383b')
+const bleached = new THREE.Color('#a59678')
 const silt = new THREE.Color('#dfc9a2')
 const wetStone = new THREE.Color('#665446')
 const flowstone = new THREE.Color('#d7b788')
@@ -207,11 +209,12 @@ function paintCaves(x: number, y: number, z: number, normal: THREE.Vector3, ao: 
     // Bare basalt. The benches weather pale, the risers stay dark, and the
     // only green is a little dry growth in the cracks of the highest ground:
     // an even moss over the whole top read as a lawn on a dune.
-    const flat = smooth(normal.y, 0.55, 0.9)
-    color.copy(darkBasalt).lerp(basalt, 0.3 + 0.45 * grain)
-      .lerp(bleached, flat * smooth(y, 1.4, 4.2) * (0.3 + 0.5 * grain))
+    const flat = smooth(normal.y, 0.52, 0.86)
+    color.copy(darkBasalt).lerp(basalt, 0.15 + 0.72 * grain)
+      .lerp(bleached, flat * smooth(y, 1.4, 4.2) * (0.22 + 0.62 * grain))
     const tuft = smooth(noise3(x * 0.55 + 4.2, y * 0.3, z * 0.55 - 9.1), 0.6, 0.78)
-    color.lerp(moss, tuft * flat * smooth(y, 3.0, 5.5) * 0.4)
+    color.lerp(moss, tuft * flat * smooth(y, 3.0, 5.5) * 0.67)
+    color.multiplyScalar(0.54 + 0.46 * ao)
   } else {
     // A pale silty thread catches the skylight and leads around the blind bend.
     const channel = bell((x - centreX(z)) / 4.3)
@@ -235,11 +238,17 @@ export function createTidalCaves(scene: THREE.Scene, lowPower: boolean) {
   }
   rock.geometry.setAttribute('causticExposure', new THREE.BufferAttribute(exposure, 1))
   const rockMaterial = reefRockMaterial({ vertexColors: true, roughness: 0.88 }, false, true)
+  fractureBasalt(rockMaterial)
   const shoreTide = rockMaterial.userData.shoreTide as { value: number }
-  const mesh = new THREE.Mesh(rock.geometry, rockMaterial)
+  const { shell, detail } = dressOutcrop(rock, lowPower)
+  rock.geometry = shell
+  const mesh = new THREE.Mesh(shell, rockMaterial)
   mesh.name = 'Tidal caves'
   mesh.position.set(SITE.x, 0, SITE.z)
   scene.add(mesh)
+  detail.layers.set(DETAIL_LAYER)
+  detail.userData.noCast = lowPower
+  mesh.add(detail)
   const coral = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.89 })
   for (const pool of pools) {
     const garden = reefLife(rock, { count: lowPower ? 9 : 17, centre: [pool.x + 3.3, pool.z], reach: 4.8, minY: -11, maxY: -1.7 })

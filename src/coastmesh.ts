@@ -59,13 +59,13 @@ export function createCoastalTerrain(span: number, segments: number, heightAt: (
   // between the collision surface and the triangle the player actually sees.
   function sampleFace(x: number, z: number, read: (a: number, b: number, c: number, wa: number, wb: number, wc: number) => number) {
     const gx = (x + span) / step, gz = (z + span) / step
-    if (!(gx >= 0 && gz >= 0 && gx < segments && gz < segments)) return -Infinity
-    const i = Math.floor(gx), j = Math.floor(gz)
+    if (!(gx >= 0 && gz >= 0 && gx <= segments && gz <= segments)) return -Infinity
+    const i = Math.min(Math.floor(gx), segments - 1), j = Math.min(Math.floor(gz), segments - 1)
     const cell = j * segments + i
     const start = cellStarts[cell]
     const n = cellStarts[cell + 1] - start === 6 ? 1 : fine
     const u = (gx - i) * n, v = (gz - j) * n
-    const col = Math.floor(u), row = Math.floor(v)
+    const col = Math.min(Math.floor(u), n - 1), row = Math.min(Math.floor(v), n - 1)
     const fx = u - col, fz = v - row
     const face = start + 6 * (row * n + col)
     if (fx + fz <= 1) {
@@ -73,5 +73,14 @@ export function createCoastalTerrain(span: number, segments: number, heightAt: (
     }
     return read(faces.getX(face + 3), faces.getX(face + 4), faces.getX(face + 5), 1 - fz, 1 - fx, fx + fz - 1)
   }
-  return Object.assign(geometry, { sampleFace })
+  // Props and bootprints share the same interpolation. Props can also lie
+  // outside the drawn mesh, where the surrounding terrain is the fallback.
+  const position = geometry.getAttribute('position')
+  const readHeight = (a: number, b: number, c: number, wa: number, wb: number, wc: number) =>
+    wa * position.getY(a) + wb * position.getY(b) + wc * position.getY(c)
+  function heightOnMesh(x: number, z: number) {
+    const h = sampleFace(x, z, readHeight)
+    return h === -Infinity ? heightAt(x, z) : h
+  }
+  return { geometry: Object.assign(geometry, { sampleFace }), heightOnMesh, fine }
 }

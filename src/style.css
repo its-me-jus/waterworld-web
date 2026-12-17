@@ -219,6 +219,8 @@ body.underwater #bubbles {
 /* —— whisper lines —— */
 #whisper {
   position: fixed;
+  width: max-content;
+  text-wrap: balance;
   left: 50%;
   bottom: 24%;
   transform: translateX(-50%);
@@ -265,59 +267,9 @@ body.film #depth,
 body.film #whisper,
 body.film #skip-chute,
 body.film #touch-controls,
-body.film #arrival-title,
 body.film #control-hint,
 body.film #sea-help {
   display: none !important;
-}
-
-/* A title over the landscape, then just the landscape. */
-#arrival-title {
-  position: fixed;
-  top: max(17%, 8rem);
-  left: 0;
-  width: 100%;
-  padding: 0 1.25rem;
-  z-index: 5;
-  text-align: center;
-  color: #f4f2df;
-  text-shadow: 0 1px 3px rgba(3, 24, 32, 0.48), 0 2px 25px rgba(7, 38, 46, 0.45);
-  pointer-events: none;
-  animation: arrival-title 12s both;
-}
-
-.arrival-kicker {
-  display: block;
-  font-size: 0.57rem;
-  letter-spacing: 0.28em;
-  font-weight: 500;
-}
-
-#arrival-title h1 {
-  font: normal clamp(3.3rem, 7.5vw, 6.6rem)/1.12 Georgia, 'Times New Roman', serif;
-  letter-spacing: -0.055em;
-  margin: 0.8rem 0 1.15rem;
-}
-
-.arrival-rule {
-  display: block;
-  width: 2.5rem;
-  height: 1px;
-  background: currentColor;
-  opacity: 0.65;
-  margin: auto;
-}
-
-#arrival-title p {
-  font: italic 0.85rem Georgia, serif;
-  letter-spacing: 0.06em;
-  margin: 0.9rem 0 0;
-}
-
-@keyframes arrival-title {
-  0%, 9% { opacity: 0; transform: translateY(8px); }
-  26%, 65% { opacity: 1; transform: translateY(0); }
-  100% { opacity: 0; transform: translateY(-5px); }
 }
 
 #control-hint {
@@ -389,14 +341,19 @@ button:focus-visible { outline: 2px solid #f2e6b8; outline-offset: 5px; }
 
 @media (max-width: 600px) {
   #depth { top: max(5rem, calc(env(safe-area-inset-top) + 4rem)); }
+  body.touch-ui #whisper { bottom: max(36%, calc(env(safe-area-inset-bottom) + 16.25rem)); }
+}
+@media (max-width: 479px), (max-width: 600px) and (min-height: 501px) {
+  #app:has(#skip-chute:not([hidden])):not(:has(#heist-intro:not(.heist-out))) #depth {
+    right: max(1.1rem, env(safe-area-inset-right));
+    left: auto;
+    transform: none;
+  }
 }
 
 @media (max-height: 500px) {
-  #arrival-title { top: max(22%, 5.5rem); }
-  #arrival-title h1 { font-size: 3.2rem; margin: 0.3rem 0 0.65rem; }
-  #arrival-title p { margin-top: 0.5rem; }
-  body.touch-ui #control-hint { bottom: 1.4rem; max-width: calc(100vw - 23rem); }
-  body.touch-ui #whisper { bottom: 29%; }
+  body.touch-ui #control-hint { bottom: max(1.4rem, env(safe-area-inset-bottom)); max-width: calc(100vw - 17.5rem); }
+  body.touch-ui #whisper { bottom: max(29%, calc(env(safe-area-inset-bottom) + 6.6rem)); max-width: calc(100vw - 17rem); }
 }
 
 @media (max-height: 500px) and (min-width: 480px) {
@@ -404,10 +361,5 @@ button:focus-visible { outline: 2px solid #f2e6b8; outline-offset: 5px; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  #arrival-title { animation: arrival-title 12s both; }
-  @keyframes arrival-title {
-    0%, 9%, 100% { opacity: 0; }
-    26%, 65% { opacity: 1; }
-  }
   #control-hint, #whisper, #depth { transition-duration: 0.15s; }
 }

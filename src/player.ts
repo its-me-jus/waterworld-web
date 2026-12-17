@@ -215,6 +215,13 @@ export type PlayerModifiers = {
   crouched?: boolean
 }
 
+export function applyTouchLook(player: PlayerState, input: InputState) {
+  if (Math.abs(input.lookDeltaX) > 0.01 || Math.abs(input.lookDeltaY) > 0.01) {
+    player.yaw -= input.lookDeltaX * LOOK_SENS_TOUCH
+    player.pitch = clamp(player.pitch - input.lookDeltaY * LOOK_SENS_TOUCH, -1.45, 1.45)
+  }
+}
+
 export function updatePlayer(
   player: PlayerState,
   camera: PerspectiveCamera,
@@ -227,10 +234,7 @@ export function updatePlayer(
   holdDiveDepth = false,
   mods?: PlayerModifiers,
 ): PlayerFrame {
-  if (Math.abs(input.lookDeltaX) > 0.01 || Math.abs(input.lookDeltaY) > 0.01) {
-    player.yaw -= input.lookDeltaX * LOOK_SENS_TOUCH
-    player.pitch = clamp(player.pitch - input.lookDeltaY * LOOK_SENS_TOUCH, -1.45, 1.45)
-  }
+  applyTouchLook(player, input)
 
   const forwardX = -Math.sin(player.yaw)
   const forwardZ = -Math.cos(player.yaw)

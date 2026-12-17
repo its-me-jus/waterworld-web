@@ -178,8 +178,41 @@ float dither(vec2 p) {
   return (v / 16.0 - 0.5) / 255.0;
 }
 
+// Palm leaflets and rigging can disappear between pixels. Resolve only
+// high-contrast edges in the existing composite, before adding bloom.
+// Measure contrast in compressed light so the sun can't smear a long trail.
+float edgeLight(vec3 c) {
+  float y = dot(c, vec3(.25,.65,.10));
+  return y / (.24 + y);
+}
+vec3 sceneSample() {
+  vec3 centre = texture2D(tDiffuse, vUv).rgb;
+  #ifdef RESOLVE_EDGES
+    vec2 dx = 1.0 / vec2(textureSize(tDiffuse, 0));
+    vec2 dy = vec2(dx.x, -dx.y);
+    float a = edgeLight(texture2D(tDiffuse, vUv - dx * .63).rgb);
+    float b = edgeLight(texture2D(tDiffuse, vUv + dy * .63).rgb);
+    float c = edgeLight(texture2D(tDiffuse, vUv - dy * .63).rgb);
+    float d = edgeLight(texture2D(tDiffuse, vUv + dx * .63).rgb);
+    float m = edgeLight(centre);
+    float low = min(m, min(min(a,b), min(c,d)));
+    float high = max(m, max(max(a,b), max(c,d)));
+    float strength = smoothstep(.065, .24, high - low);
+    if (strength > 0.0) {
+      vec2 along = vec2((a+b)-(c+d), (b+d)-(a+c));
+      vec2 stepUV = dx * along / max(.075, max(abs(along.x),abs(along.y)));
+      vec3 pair = .5 * (textureLod(tDiffuse, vUv - stepUV * .75, 0.).rgb
+                      + textureLod(tDiffuse, vUv + stepUV * .75, 0.).rgb);
+      // Protect one-pixel lines against the bright sky.
+      pair = clamp(pair, centre * .29, centre * 2.15 + .04);
+      centre = mix(centre, pair, .55 * strength);
+    }
+  #endif
+  return centre;
+}
+
 void main() {
-  vec3 col = min(texture2D(tDiffuse, vUv).rgb, vec3(64.0)) * uExposure;
+  vec3 col = min(sceneSample(), vec3(64.0)) * uExposure;
 
   #ifdef USE_BLOOM
     #ifdef USE_WIDE_BLOOM
@@ -350,7 +383,7 @@ export function createPostChain(
   const compositeMat = new THREE.ShaderMaterial({
     defines: {
       USE_BLOOM: '',
-      ...(useWideBloom ? { USE_WIDE_BLOOM: '' } : {}),
+      ...(useWideBloom ? { USE_WIDE_BLOOM: '', RESOLVE_EDGES: '' } : {}),
       USE_RAYS: '',
       // Phones take half the taps; the streaks come out a touch coarser
       RAY_STEPS: opts.lowPower ? '8' : '16',

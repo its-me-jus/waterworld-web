@@ -1,6 +1,55 @@
 import * as THREE from 'three'
 import { WAVES, WAVE_COUNT, chopScale } from './waves'
 
+// One seamless sheet of fractal noise. RG stores the slopes for wind chop,
+// B the height and A the small ripples. Mips integrate out waves smaller
+// than a pixel during the parachute drop. No additional passes or assets.
+function makeWindSheet() {
+  const n = 256
+  const surface = new Float32Array(n * n)
+  const ripples = new Float32Array(n * n)
+  const pixels = new Uint8Array(n * n * 4)
+  let state = 1227
+  for (let grid = 8; grid <= 128; grid *= 2) {
+    const lattice = new Float32Array(grid * grid)
+    for (let i = 0; i < lattice.length; i++) {
+      state = (Math.imul(1664525, state) + 1013904223) >>> 0
+      lattice[i] = state / 4294967296 - 0.5
+    }
+    const weight = (8 / grid) ** 0.74
+    for (let y = 0; y < n; y++) {
+      const row = y * grid / n
+      const y0 = Math.floor(row), y1 = (y0 + 1) % grid
+      const fy = row - y0, ty = fy * fy * (3 - 2 * fy)
+      for (let x = 0; x < n; x++) {
+        const col = x * grid / n
+        const x0 = Math.floor(col), x1 = (x0 + 1) % grid
+        const fx = col - x0, tx = fx * fx * (3 - 2 * fx)
+        const a = lattice[y0 * grid + x0] * (1 - tx) + lattice[y0 * grid + x1] * tx
+        const b = lattice[y1 * grid + x0] * (1 - tx) + lattice[y1 * grid + x1] * tx
+        const v = a * (1 - ty) + b * ty
+        surface[y * n + x] += v * weight
+        if (grid >= 64) ripples[y * n + x] += v
+      }
+    }
+  }
+  const pack = (f: number) => Math.max(0, Math.min(255, Math.round(127.5 + f * 255)))
+  for (let i = 0; i < surface.length; i++) {
+    const x = i % n, row = i - x
+    pixels[4 * i] = pack((surface[row + (x + 1) % n] - surface[row + (x + n - 1) % n]) * 1.85)
+    pixels[4 * i + 1] = pack((surface[(i + n) % (n * n)] - surface[(i + n * n - n) % (n * n)]) * 1.85)
+    pixels[4 * i + 2] = pack(surface[i] * 0.72)
+    pixels[4 * i + 3] = pack(ripples[i] * 0.53)
+  }
+  const map = new THREE.DataTexture(pixels, n, n)
+  map.wrapS = map.wrapT = THREE.RepeatWrapping
+  map.minFilter = THREE.LinearMipmapLinearFilter
+  map.magFilter = THREE.LinearFilter
+  map.generateMipmaps = true
+  map.needsUpdate = true
+  return map
+}
+
 const noiseGLSL = /* glsl */ `
 float hash(vec2 p) {
   return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
@@ -77,7 +126,7 @@ void main() {
   // Waves live in world space so the mesh can follow the camera seamlessly
   vec3 world = (modelMatrix * vec4(position, 1.0)).xyz;
 
-  // 1 on the beach, 0 in the open sea — matches shelterAt() in waves.ts
+  // 1 on the beach, 0 in the open sea - matches shelterAt() in waves.ts
   float lee = 0.0;
   if (uShelter.w > uShelter.z) {
     float sd = length(world.xz - uShelter.xy);
@@ -98,7 +147,7 @@ void main() {
   float limit = clamp((uBand - 1.0) * 2.0, 0.0, 1.0);
 
   for (int i = 0; i < ${WAVE_COUNT}; i++) {
-    // Long swell dies against the island; short waves keep a lap — waves.ts
+    // Long swell dies against the island; short waves keep a lap - waves.ts
     float keep = 0.1 + 0.35 * (1.0 - clamp(uWaves[i].w / 60.0, 0.0, 1.0));
     float att = mix(1.0, keep, lee);
     att *= mix(1.0, smoothstep(2.0 * cell, 4.5 * cell, uWaves[i].w), limit);
@@ -106,7 +155,7 @@ void main() {
   }
 
   // Chop rides the sea state's amp (glass-offs oil it down) and the storm's
-  // chopScale (squalls whip it up) — the lee hushes it to a ripple. It is
+  // chopScale (squalls whip it up) - the lee hushes it to a ripple. It is
   // finer than any stretched grid can hold, so it goes first.
   float chop =
     (fbm(world.xz * 0.08 + vec2(uTime * 0.07, -uTime * 0.05), 4) - 0.5) * 0.55 * uAmp +
@@ -114,7 +163,7 @@ void main() {
   disp.y += chop * uChopScale * (1.0 - 0.65 * lee) * (1.0 - limit);
 
   world += disp;
-  // Mean sea level — matches oceanState.tide / sampleOcean
+  // Mean sea level - matches oceanState.tide / sampleOcean
   world.y += uTide;
 
   vCrest = smoothstep(0.4, 1.35, disp.y);
@@ -127,6 +176,7 @@ void main() {
 
 const fragmentShader = /* glsl */ `
 uniform samplerCube uEnvMap;
+uniform sampler2D uWind;
 uniform vec3 uDeepColor;
 uniform vec3 uShallowColor;
 uniform vec3 uUnderColor;
@@ -150,10 +200,9 @@ uniform vec4 uShelf;
 uniform sampler2D uSeabed;
 uniform vec4 uSeabedRect;
 uniform vec2 uSeabedRange;
-// The same wave trains the vertex stage moves, for drawing them per pixel from height
-uniform vec4 uWaves[${WAVE_COUNT}];
-uniform vec2 uWaveExtra[${WAVE_COUNT}];
+uniform float uTidalSteps;
 uniform float uAmp;
+uniform float uTide;
 uniform float uBand;
 
 varying vec3 vWorldPos;
@@ -162,34 +211,16 @@ varying float vCrest;
 
 ${noiseGLSL}
 
-// The sea's surface as it looks from the air, worked out for each pixel so it
-// does not depend on how coarse the mesh under it is. A sum of a few perfect
-// wave trains is a perfect lattice when you can see a square kilometre of it,
-// which no sea is. A real one is short-crested: a crest runs a few
-// wavelengths and gives out, and waves arrive a few at a time. So each train
-// here has its own two slow fields, one that lets its crests wander and one
-// that brings its height up and down in groups, and the trains never lock
-// together. A train finer than a couple of pixels fades out instead of
-// shimmering. The two shortest trains are left to the ripple detail.
-vec3 seaFromAbove(vec2 p, float lee) {
-  float foot = max(length(dFdx(p)), length(dFdy(p)));
-  vec2 slope = vec2(0.0);
-  for (int i = 0; i < ${WAVE_COUNT} - 2; i++) {
-    float wavelength = uWaves[i].w;
-    float k = 6.28318530718 / wavelength;
-    float c = sqrt(9.8 / k) * uWaveExtra[i].y;
-    vec2 d = normalize(uWaves[i].xy);
-    float fi = float(i);
-    vec2 q = p / wavelength;
-    float wander = (noise(q * 0.17 + vec2(fi * 5.3, fi * 2.1)) - 0.5) * 7.0;
-    float f = k * (dot(d, p) - c * uTime) + uWaveExtra[i].x + wander;
-    // The groups drift downwind with the waves, at half their speed as groups do
-    float group = smoothstep(0.22, 0.78, noise(q * 0.27 - d * (c * uTime * 0.5 * 0.27 / wavelength) + vec2(fi * 1.7 + 9.0, fi * 4.3))) * 1.7;
-    float keep = mix(1.0, 0.1 + 0.35 * (1.0 - clamp(wavelength / 60.0, 0.0, 1.0)), lee);
-    float seen = 1.0 - smoothstep(0.16 * wavelength, 0.42 * wavelength, foot);
-    slope += d * (uWaves[i].z * uAmp * keep * group * seen * cos(f));
-  }
-  return normalize(vec3(-slope.x, 1.0, -slope.y));
+// From the air, avoid repeating the same six sine waves across kilometres.
+// Two crossed trains of short crests, with a longer swell under them. Both
+// are filtered at the fragment footprint rather than the stretched grid.
+vec2 windSlope(vec2 p, float lee, float macro) {
+  mat2 turn = mat2(0.8, 0.6, -0.6, 0.8);
+  vec2 swell = texture2D(uWind, (p - vec2(7.7, 1.1) * uTime) / vec2(810.0, 1490.0)).rg - 0.5;
+  vec2 chop = texture2D(uWind, (turn * p - vec2(0.6, 3.6) * uTime) / vec2(540.0, 208.0)).rg - 0.5;
+  vec2 capillary = texture2D(uWind, (p + vec2(1.8, -0.5) * uTime) / vec2(94.0, 149.0)).rg - 0.5;
+  vec2 slope = swell * vec2(0.42, 0.23) + (chop * vec2(0.20, 0.42)) * turn + capillary * 0.31;
+  return slope * (0.52 + macro * 0.85) * (1.0 - 0.62 * lee) * uAmp;
 }
 
 // Micro-detail normal from noise gradient, faded with distance to kill shimmer
@@ -247,6 +278,25 @@ float waterDepth(vec3 p) {
   return mix(100.0, p.y - floorY, inside.x * inside.y * step(0.001, uSeabedRange.y));
 }
 
+// A filtered grid curves between its four corners, while the visible sand
+// is made of planes. Subtract the bilinear cross term inside each triangle
+// so foam and the clear edge follow the exact diagonal drawn by coastmesh.
+float tidalCorrection(vec2 p) {
+  vec2 uv = (p - uSeabedRect.xy) * uSeabedRect.zw;
+  ivec2 size = textureSize(uSeabed, 0);
+  vec2 xy = uv * vec2(size) - .5;
+  ivec2 c = ivec2(floor(xy));
+  if (any(lessThan(c, ivec2(0))) || any(greaterThanEqual(c, size - 1))) return 0.;
+  float h00 = texelFetch(uSeabed, c, 0).r;
+  float h10 = texelFetch(uSeabed, c + ivec2(1,0), 0).r;
+  float h01 = texelFetch(uSeabed, c + ivec2(0,1), 0).r;
+  float h11 = texelFetch(uSeabed, c + ivec2(1,1), 0).r;
+  vec2 f = fract(xy * uTidalSteps);
+  vec2 b = 1.0 - f;
+  float factor = min(f.x * f.y, b.x * b.y) / (uTidalSteps * uTidalSteps);
+  return (h00 - h01 - h10 + h11) * uSeabedRange.y * factor;
+}
+
 // GGX specular — gives tight sun glitter instead of a plastic blob
 float ggx(vec3 N, vec3 V, vec3 L, float rough) {
   vec3 H = normalize(V + L);
@@ -276,9 +326,11 @@ void main() {
   float fade = 1.0 / (1.0 + dist * 0.035);
   // The swell is a sum of a few fixed wave trains, and from any height their
   // crossing shows as a regular diamond lattice. Real sea breaks into big slow
-  // patches — slicks and rougher wind lanes — so the far normal is eased
+  // patches - slicks and rougher wind lanes - so the far normal is eased
   // toward flat by a patch field a couple of hundred metres across.
-  float macro = fbm(vWorldPos.xz * 0.0045 + vec2(uTime * 0.004, -uTime * 0.003), 3);
+  vec2 seaPos = vWorldPos.xz;
+  vec4 drift = texture2D(uWind, (seaPos - vec2(1.33, 0.24) * uTime) / vec2(1970.0, 1090.0));
+  float macro = drift.b;
   float farN = smoothstep(60.0, 520.0, dist);
   // Past a kilometre or so the swell is finer than the grid it's drawn on and
   // only aliases into the lattice; the sea out there is an even sheen anyway
@@ -286,9 +338,13 @@ void main() {
   vec3 base = normalize(mix(vNormal, vec3(0.0, 1.0, 0.0), farFlat));
   // 0 at sea level, 1 once the eye is up where the mesh is stretched
   float high = smoothstep(1.0, 2.0, uBand);
-  if (high > 0.001) base = normalize(mix(base, seaFromAbove(vWorldPos.xz, lee), high));
-  vec3 detail = detailNormal(vWorldPos.xz, fade * (1.0 - 0.78 * lee) * (0.7 + 0.6 * macro));
-  vec3 N = normalize(base + vec3(detail.x, 0.0, detail.z) * 0.7);
+  vec2 wind = windSlope(seaPos, lee, macro);
+  vec3 detail = vec3(0.0, 1.0, 0.0);
+  if (high < 1.0) {
+    detail = detailNormal(seaPos, fade * (1.0 - 0.70 * lee) * (0.7 + 0.6 * macro));
+  }
+  vec3 N = mix(base + vec3(detail.x, 0.0, detail.z) * 0.7,
+               vec3(-wind.x, 1.0, -wind.y), high);
   N.y = max(N.y, 0.12);
   N = normalize(N);
 
@@ -326,7 +382,7 @@ void main() {
 
     float snell = smoothstep(0.24, 0.95, upness);
     vec3 mirror = mix(murk * 1.15, vec3(0.3, 0.55, 0.6) * mix(0.025, 1.0, uDaylight), 0.25);
-    // Outside the window the surface is a rippled mirror of the sea below —
+    // Outside the window the surface is a rippled mirror of the sea below -
     // let the swell and chop modulate it so it reads as moving water, not a lid
     float ripple = clamp(0.5 + (N.x * 0.7 + N.z * 0.5) * 1.3, 0.0, 1.0);
     mirror *= 0.8 + 0.4 * ripple + pow(caus, 1.4) * 0.6;
@@ -371,129 +427,169 @@ void main() {
   vec3 R = reflect(-V, N);
   R.y = max(R.y, 0.015); // never sample below the horizon
   vec3 sky = textureCube(uEnvMap, R).rgb;
-  // Physical sky can spike near the sun — keep reflections from blowing out
+  // Physical sky can spike near the sun - keep reflections from blowing out
   sky = min(sky, vec3(1.2));
   // Grazing reflections read darker/greyer on real water, not milky white
   sky = mix(sky * 0.42, sky, smoothstep(0.0, 0.38, R.y));
-  sky = mix(sky, uHorizonColor * 0.7, smoothstep(0.28, 0.0, R.y) * 0.45);
+  sky = mix(sky, uHorizonColor * 0.7, (1.0 - smoothstep(0.0, 0.28, R.y)) * 0.45);
+  // At distance the reflected sky covers a wide cone. Suppress sharp
+  // discontinuities from the cube horizon, preserving a broken wind sheen.
+  sky = mix(sky, uHorizonColor * vec3(0.23, 0.37, 0.52), 0.45 * high);
 
   // Schlick fresnel for water (F0 ~ 0.02), capped so near water keeps its colour
   float ndv = max(dot(N, V), 0.0);
   float fres = 0.02 + 0.9 * pow(1.0 - ndv, 5.0);
   fres = min(fres, 0.52);
 
-  // Body colour: deeper looking down the wave, brighter on the shoulders
   float facing = clamp(N.y, 0.0, 1.0);
+  float storm = clamp((uChopScale - 1.0) * 0.476, 0.0, 1.0);
+  float light = mix(0.018, 1.0, uDaylight) * (1.0 - 0.53 * storm);
   vec3 body = mix(uDeepColor, uShallowColor, pow(facing, 2.2));
-  // The slicks read a shade darker and glassier than the wind lanes
-  body *= 0.9 + 0.2 * macro;
+  // Water out beyond the shelf keeps its blue even under the warm sun.
+  body *= mix(vec3(0.94, 0.84, 0.97), vec3(0.59, 0.54, 0.83), high);
+  body *= 0.715 + 0.42 * macro + 0.17 * drift.a;
 
-  // Island shelf — ankle-deep water over the sand, opaque blue again offshore.
-  // Approximates depth from radial distance (volcanic cone); good enough that
-  // the hard cut softens and a band of turquoise reads as shallows.
-  float shelf = 0.0;
-  if (uShelf.w > uShelf.z) {
-    float rd = length(vWorldPos.xz - uShelf.xy);
-    shelf = 1.0 - smoothstep(uShelf.z, uShelf.w, rd);
-  }
-  // Real depth where the island's grid reaches. The radial shelf above only
-  // knows distance from the centre, and the island isn't round — the turquoise
-  // band and the waterline drifted off the actual beach.
+  // The level over the real sea floor controls transparency and swash. The
+  // floor texture clips at -20 m, so a deep sample must have no sand tint.
   float depthW = waterDepth(vWorldPos);
   float hasBed = step(0.001, uSeabedRange.y);
-  // For colour only, the depth is roughened off the beach: a reef's outer edge
-  // is spurs and grooves, not a contour line, and the roughening also hides
-  // the 6 m grid the depth comes from
-  float depthC = depthW + (fbm(vWorldPos.xz * 0.045, 3) - 0.5) * 7.0 * smoothstep(1.0, 12.0, depthW);
-  // 1 in water up to ~1.5 m, 0 past ~9 m — a lagoon a few metres deep still
-  // reads as turquoise, not only the last stretch against the sand
-  float shallow = mix(shelf, 1.0 - smoothstep(1.5, 9.0, depthC), hasBed);
-  // Clear tropical water shows sand down to thirty metres or so: off the reef
-  // the turquoise gives way through teal to blue, not in one step
-  float reefFall = hasBed * (1.0 - smoothstep(6.0, 32.0, depthC)) * (1.0 - shallow);
-  // Warmer turquoise over the sand — beach shallows, not pool chlorine. With
-  // real depth the tint covers more water than the radial shelf did, and the
-  // old pale mix read as milky grey; this one keeps its saturation.
-  vec3 sandTint = mix(vec3(0.52, 0.8, 0.74), vec3(0.16, 0.6, 0.56), hasBed);
-  // Sand bounce needs sunlight. A constant tint made the night lagoon glow
-  // turquoise even when its beach and sky were dark.
-  sandTint *= mix(0.025, 1.0, uDaylight);
-  vec3 beachShallow = mix(uShallowColor * 1.65, sandTint, 0.48);
-  body = mix(body, beachShallow, shallow * 0.82);
-  body = mix(body, mix(uShallowColor * 1.2, vec3(0.06, 0.4, 0.47) * mix(0.025, 1.0, uDaylight), 0.55), reefFall * 0.6);
+  float nearBeach = 1.0 - smoothstep(18.0, 62.0, dist);
+  if (nearBeach > 0.0 && depthW < 2.0 && hasBed > 0.0) {
+    depthW += tidalCorrection(seaPos) * nearBeach * (1.0 - smoothstep(1., 2., depthW));
+  }
+  float shelf = 0.0;
+  if (uShelf.w > uShelf.z) {
+    shelf = 1.0 - smoothstep(uShelf.z, uShelf.w, distance(seaPos, uShelf.xy));
+  }
+
+  // Stationary sand bars and dark coral fingers. Vary their scale, warp
+  // both with a coarser field, and soften the angular six-metre seabed grid.
+  vec4 bank = texture2D(uWind, seaPos / 537.0);
+  vec2 bend = (bank.rg - 0.5) * 8.0 + (bank.ba - 0.5) * 12.0;
+  vec4 heads = texture2D(uWind, mat2(0.89, 0.46, -0.46, 0.89) * (seaPos + bend) / vec2(193.0, 110.0));
+  float grains = texture2D(uWind, (seaPos - bend * 0.38) / 42.0).b;
+  float relief = 0.48 * bank.b + 0.32 * heads.b + 0.13 * grains + 0.07 * heads.a;
+  vec2 outward = normalize(seaPos - uShelf.xy + vec2(0.0001));
+  // The steep seaward wall separates the crest from the shallow beach. A
+  // lookup on either side also lets fingers extend past the regular lip.
+  vec3 offset = vec3(outward.x, 0.0, outward.y);
+  float outside = waterDepth(vWorldPos + offset * 21.0);
+  float inside = waterDepth(vWorldPos - offset * (20.0 + 20.0 * bank.b));
+  float wall = smoothstep(6.0, 18.0, outside) * (1.0 - smoothstep(8.0, 17.0, inside)) * hasBed;
+  // There is no shallow crest across the entrance to the landing cove.
+  float pass = (1.0 - smoothstep(0.052, 0.125, distance(outward, normalize(vec2(-205.0, 148.0))))) *
+               smoothstep(1.0, 3.8, depthW);
+  float crest = wall * (1.0 - smoothstep(1.1, 5.5, depthW)) * (1.0 - pass);
+  float channel = max(smoothstep(0.49, 0.75, relief) * smoothstep(0.7, 3.6, depthW), 0.68 * pass);
+  float coral = smoothstep(0.51, 0.69, relief + 0.085 * wall);
+  float shoal = wall * smoothstep(0.28, 0.62, relief) * (1.0 - pass) * (1.0 - smoothstep(7.0, 19.0, inside));
+  float optical = max(0.0, depthW + (relief - 0.48) * 7.5 * smoothstep(0.3, 3.7, depthW));
+  optical = mix(optical, min(optical, 7.0 + heads.b * 4.0), shoal);
+  float shallow = mix(shelf, 1.0 - smoothstep(1.1, 11.0, optical), hasBed);
+
+  // The tidal basalt is a separate mesh. These two shelves at its foot
+  // follow the two ridges in tidal-caves.ts, tied to the air-bell anchor.
+  vec2 cave = seaPos - uCavePool.xy - vec2(13.5, -0.5);
+  float lip = (length(vec2(cave.x - 1.6 * sin(cave.y * 0.17), cave.y * 0.419)) - 13.2);
+  float west = length((cave + vec2(12.6, 1.0)) * vec2(1.0, 0.51)) - 10.9;
+  float rockEdge = min(lip, west) + (grains - 0.5) * 2.1;
+  float rock = (1.0 - smoothstep(0.0, 21.0, rockEdge + (relief - 0.5) * 26.0)) *
+               smoothstep(-3.4, -0.3, rockEdge) * step(0.0001, uCavePool.z);
+  shallow = max(shallow, rock * 0.68);
+
+  // Dark patches sit under clear jade water. Where coarse coral gives way
+  // to sand, the refracted sunlight returns brighter and greener.
+  float sand = 1.0 - smoothstep(0.24, 0.59, relief);
+  vec3 beachShallow = mix(vec3(0.034, 0.36, 0.41), vec3(0.17, 0.65, 0.59), sand);
+  beachShallow = mix(beachShallow, vec3(0.020, 0.22, 0.21), coral * 0.82);
+  beachShallow *= light;
+  vec3 blue = vec3(0.009, 0.26, 0.32) * light;
+  float tint = (1.0 - smoothstep(4.0, 18.8, optical)) * (1.0 - 0.84 * channel);
+  tint = max(mix(shelf, max(tint, 0.47 * shoal), hasBed), rock * 0.88);
+  float sandLight = (1.0 - smoothstep(0.4, 6.2, optical)) * 0.76 + 0.19 * sand;
+  vec3 lagoon = mix(blue, beachShallow, sandLight);
+  lagoon = mix(lagoon, vec3(0.012, 0.13, 0.14) * light, 0.67 * coral);
+  lagoon *= 0.85 + grains * 0.26 + (heads.a - 0.5) * 0.18;
+  body = mix(body, lagoon, tint * 0.94);
 
   // Subsurface glow where the sun shines through a wave back
   float sss = pow(max(dot(-L, V) * 0.5 + 0.5, 0.0), 3.0) * (1.0 - facing);
   body += vec3(0.05, 0.3, 0.24) * sss * 0.8 * mix(0.025, 1.0, uDaylight);
-  // Extra glow in the shallows — light bouncing off sand underfoot
+  // Extra glow in the shallows - light bouncing off sand underfoot
   body += beachShallow * shallow * 0.08 * facing;
 
-  // Shallows give the sand more of a say — less mirror, more body colour.
+  // Shallows give the sand more of a say - less mirror, more body colour.
   // Strong enough that a lagoon stays turquoise seen across it from swimming
   // height, where the mirror would otherwise turn it the same blue as the sea
-  fres *= 1.0 - 0.72 * shallow;
+  fres *= 1.0 - 0.63 * shallow;
 
   vec3 color = mix(body, sky, fres);
 
   // Troughs sit in their own shadow
-  float ao = 0.68 + 0.32 * smoothstep(-2.0, 1.4, vWorldPos.y);
-  color *= ao;
+  float ao = 0.68 + 0.32 * smoothstep(-2.0, 1.4, vWorldPos.y - uTide);
+  color *= mix(ao, 0.98 + dot(wind, L.xz) * 1.20, high);
 
-  // Sun glitter: sharp near, broader far — dialled back over the shelf so it
-  // doesn't glitter like open ocean on ankle-deep water
-  float rough = mix(0.05, 0.2, clamp(dist * 0.006, 0.0, 1.0));
-  // From the air every wave is drawn, so the sun can find its own facets: a
-  // tighter lobe gives a path of glints where the broad one gave a white sheet
-  rough = mix(rough, 0.11, high);
-  rough = mix(rough, 0.24, shallow);
-  // From high up the broad far lobe spreads into a white sheet over half the
-  // sea, so the glare thins as the eye climbs
-  float altGlare = 1.0 - 0.65 * smoothstep(40.0, 220.0, uCameraPos.y);
-  color += uSunColor * ggx(N, V, L, rough) * mix(1.6, 0.55, shallow) * altGlare;
+  // Conserve a little headroom in sun glitter. The old unbounded GGX
+  // spike + bloom turned a third of the scene white at sunrise.
+  float rough = mix(0.085, 0.21, clamp(dist * 0.006, 0.0, 1.0));
+  rough = mix(rough, 0.143 + 0.043 * macro, high);
+  rough = mix(rough, 0.26, shallow);
+  float glint = ggx(N, V, L, rough) * mix(0.21, 0.012, high);
+  float glare = glint / (1.0 + glint * mix(0.53, 1.75, high));
+  color += uSunColor * glare * (1.0 - 0.89 * shallow) * (1.0 - 0.75 * storm);
 
-  // Whitecaps on crests + a little foam streaking in the chop
-  float streak = fbm(vWorldPos.xz * 0.9 + vec2(uTime * 0.25, -uTime * 0.2), 3);
-  float foam = clamp(vCrest * smoothstep(0.45, 0.95, streak), 0.0, 1.0);
-  foam *= smoothstep(0.35, 0.8, facing);
-  foam = min(1.0, foam * (1.0 + uChopScale * 0.55));
-  foam *= 1.0 - 0.9 * shelf; // no open-ocean whitecaps in the lap
-  // Foam is only as white as the light on it — moonlit it should read grey-blue
-  float foamLight = 0.06 + 0.94 * uDaylight;
-  color = mix(color, vec3(0.88, 0.94, 0.97) * foamLight, foam * (0.5 + uChopScale * 0.12));
+  // Wind combs the foam into broken streaks. The same filtering as the
+  // normal keeps the foam steady in the long aerial shot.
+  vec4 froth = texture2D(uWind, (seaPos + vec2(0.36, -0.19) * uTime) / vec2(13.7, 23.0));
+  vec4 churn = texture2D(uWind, (seaPos + vec2(-0.20, 0.27) * uTime) / 68.0);
+  float streak = mix(froth.b, churn.b, 0.38);
+  float foam = mix(vCrest, smoothstep(0.11, 0.32, -wind.x), high) * smoothstep(0.50, 0.86, streak);
+  foam *= smoothstep(0.35, 0.8, facing) * (1.0 - lee);
+  float foamLight = (0.037 + 0.96 * uDaylight) * (1.0 - 0.40 * storm);
+  vec3 foamWhite = vec3(0.91, 1.0, 1.03) * foamLight;
+  color = mix(color, foamWhite, foam * (0.29 + uChopScale * 0.10));
 
-  // Soft lace of white at the waterline — complements shore.ts foam flakes
-  float laceNoise = fbm(vWorldPos.xz * 1.6 + vec2(uTime * 0.4, -uTime * 0.28), 3);
-  float lacePulse = 0.55 + 0.45 * sin(uTime * 1.2 + laceNoise * 6.0);
+  // Broken sets crest on the offshore lip. Their phase follows the depth
+  // contour and sweeps landwards. A wider, weaker trail lingers behind.
+  float phase = (depthW + (heads.b - 0.5) * 1.6 + (churn.b - 0.5) * 0.9) * 1.32 + uTime * 1.33;
+  float white = smoothstep(0.39, 0.94, sin(phase));
+  float sets = smoothstep(0.32, 0.73, 0.55 * bank.b + 0.45 * churn.b);
+  float breaker = crest * sets * (0.12 + 0.73 * white + 0.13 * heads.a);
+  float splash = rock * (1.0 - smoothstep(0.2, 5.8, rockEdge)) * (0.36 + 0.48 * sin(rockEdge * 1.6 + uTime * 1.2));
+  float rip = smoothstep(0.25, 0.63, streak + (grains - 0.5) * 0.23);
+  float surf = (breaker + max(splash, 0.0)) * (0.41 + 0.59 * rip);
+
+  // Thin, moving foam lace and swash over the sloping foreshore. The extra
+  // width from fwidth integrates narrow threads at a distance.
+  float laceNoise = mix(froth.b, froth.a, 0.33);
   float lap = mix(pow(shelf, 2.4), 1.0 - smoothstep(0.0, 1.2, depthW), hasBed);
-  float shoreLace =
-    lap *
-    smoothstep(0.28, 0.82, laceNoise) *
-    lacePulse *
-    (0.35 + 0.65 * (1.0 - facing));
-  vec3 foamWhite = vec3(0.93, 0.97, 0.99) * foamLight;
-  color = mix(color, foamWhite, shoreLace * 0.42);
-
-  // Surf lines: broken white bands that run in over the last metre and a half
-  // of water. The phase is keyed to depth, so the lines follow the beach's own
-  // contours and travel up it as depth falls away under them.
-  float surf = 0.0;
-  if (hasBed > 0.5) {
-    float zone = (1.0 - smoothstep(0.2, 1.3, depthW)) * smoothstep(-0.05, 0.1, depthW);
-    float wobble = fbm(vWorldPos.xz * 0.11 + vec2(uTime * 0.04, 0.0), 2);
-    float band = pow(0.5 + 0.5 * sin(depthW * 5.0 + wobble * 5.0 + uTime * 1.05), 9.0);
-    // Gaps have a larger scale than the fine foam. A whole contour turning
-    // white at once reads as a painted ring, especially from the drop.
-    float breaks = noise(vWorldPos.xz * 0.22 + vec2(uTime * 0.055, -uTime * 0.03));
-    float broken = smoothstep(0.46, 0.7, laceNoise) * smoothstep(0.30, 0.66, breaks);
-    // The swash: a wet edge of white where the water runs out on the sand,
-    // and a lacy line of foam riding up and back with each wave
-    float edge = (1.0 - smoothstep(0.0, 0.28, depthW)) * smoothstep(-0.03, 0.04, depthW);
-    float wash = 0.5 + 0.5 * sin(uTime * 0.55 + wobble * 4.0);
-    float washLine = exp(-pow((depthW - (0.04 + wash * 0.3)) / 0.07, 2.0)) * smoothstep(-0.03, 0.04, depthW);
-    float lace = smoothstep(0.25, 0.6, laceNoise);
-    surf = clamp(band * broken * zone * 0.65 + edge * (0.15 + 0.35 * laceNoise) + washLine * lace * (0.2 + 0.5 * breaks), 0.0, 1.0);
-    color = mix(color, foamWhite, surf * 0.65);
-  }
+  float shoreLace = lap * smoothstep(0.35, 0.66, laceNoise) * (0.13 + 0.31 * churn.b);
+  float swash = 0.31 + sin(uTime * 1.35 + churn.b * 2.3 + heads.b * 2.0) * 0.14;
+  float laceWidth = 0.075 + min(0.19, 0.47 * fwidth(depthW));
+  float line = 1.0 - smoothstep(0.0, laceWidth, abs(depthW - swash - (streak - 0.5) * 0.19));
+  float wave = smoothstep(0.70, 1.0, sin(depthW * 4.7 + churn.b * 4.1 + uTime * 1.35));
+  float shallows = 1.0 - smoothstep(0.4, 1.72, depthW);
+  float edge = 1.0 - smoothstep(0.0, 0.17 + 0.07 * froth.b, depthW);
+  surf += hasBed * (0.15 * edge + line * (0.09 + 0.58 * rip) + 0.30 * shallows * wave * rip);
+  // The bright edge pushes shoreward more quickly than the lace left
+  // in its wake. Two scales of bubbles punch holes in that receding film.
+  vec2 filmUV = seaPos + wind * .26 + outward * (uTime * .23 + churn.b * .36);
+  vec4 bubbles = texture2D(uWind, filmUV / 2.9);
+  float reach = depthW - swash + (froth.b - .5) * .23 + (bubbles.b - .5) * .079;
+  float feather = .048 + min(.12, fwidth(reach) * .65);
+  float lipFoam = 1. - smoothstep(.012, feather + .012, abs(reach));
+  float wash = smoothstep(-.03,.08,reach) * (1. - smoothstep(.05,.42,reach));
+  float bubbleRims = 1. - smoothstep(.018,.095,abs(bubbles.b + .36 * (bubbles.a - .5) - .51));
+  float trailing = wash * (.11 + .68 * bubbleRims) * smoothstep(.23,.61,streak);
+  float foamEdge = lipFoam * (.4 + .48 * bubbles.a) + trailing;
+  surf += hasBed * nearBeach * foamEdge;
+  // Facets tilted toward the key throw small broken highlights back
+  // across the lagoon. Only the outer lip gets a continuous whitecap.
+  float sparkle = pow(max(0., dot(reflect(-L, N), V)), 84.);
+  color += uSunColor * sparkle * (.15 + .54 * froth.a) * shallow * (1. - storm) * (1. - high);
+  surf += .46 * crest * smoothstep(.23,.73,streak) * (1. - .68 * sets);
+  surf = clamp(surf * smoothstep(-0.12, 0.035, depthW) + shoreLace * 0.48, 0.0, 0.96);
+  color = mix(color, foamWhite, surf);
 
   // Blend toward the sky near the mesh rim so a finite square doesn't silhouette
   float planar = length(vWorldPos.xz - uCameraPos.xz);
@@ -508,7 +604,7 @@ void main() {
   // horizon, by the same rule the dome below the horizon is painted with
   // (sky.ts), so the two meet without a seam and the sea line is soft. V.y is
   // the sine of the angle the line of sight dips below level.
-  farSea = mix(farSea, uHorizonColor, (1.0 - smoothstep(0.0, 0.11, V.y)) * high);
+  farSea = mix(farSea, uHorizonColor, 0.42 * (1.0 - smoothstep(0.0, 0.080, V.y)) * high);
   color = mix(color, farSea, far * 0.92);
 
   // Soft edge: last metres over the beach go translucent so sand peeks through
@@ -517,11 +613,11 @@ void main() {
   // ends in a hard cut where it meets the beach.
   float alphaRadial = mix(1.0, 0.38, shelf * shelf);
   // Sand stays readable through the first metre or so, then the water closes
-  // up fast — a wide see-through band read as milky grey from shore height
+  // up fast - a wide see-through band read as milky grey from shore height
   float alphaDepth = mix(0.14, 0.58, smoothstep(0.0, 0.7, depthW));
   alphaDepth = mix(alphaDepth, 1.0, smoothstep(0.8, 3.8, depthW));
   // Water you look across shows the sky, not the bottom, and the terrain
-  // shader drops far underwater ground anyway — so the see-through part
+  // shader drops far underwater ground anyway - so the see-through part
   // closes up at grazing angles and with distance. The last hand's breadth at
   // the sand stays clear either way, or the waterline turns back into a cut.
   float clearView = (1.0 - alphaDepth) *
@@ -534,6 +630,9 @@ void main() {
   alpha = mix(alpha, 0.92, surf);
   // A little more see-through right at the cut where the lace sits
   alpha *= 1.0 - shoreLace * 0.18;
+  // A wet film where the waves run out on the beach hides the difference
+  // between the coastal mesh and the bilinearly interpolated seabed.
+  alpha *= 1.0 - nearBeach * hasBed * (1.0 - smoothstep(0.045, 0.22, depthW));
   // Radial fade kills the square corners against the horizon
   alpha *= rim;
 
@@ -572,12 +671,14 @@ export function createOcean({ size = 560, segments = 280, detailOctaves = 4 }: O
       uSeabed: { value: null },
       uSeabedRect: { value: new THREE.Vector4(0, 0, 1, 1) },
       uSeabedRange: { value: new THREE.Vector2(0, 0) },
+      uTidalSteps: { value: 1 },
       uCavePool: { value: new THREE.Vector4() },
       uWaves: { value: uWaves },
       uWaveExtra: { value: uWaveExtra },
       uGrid: { value: size / segments },
       uBand: { value: 1 },
       uEnvMap: { value: null },
+      uWind: { value: makeWindSheet() },
       uDeepColor: { value: new THREE.Color('#031d2b') },
       uShallowColor: { value: new THREE.Color('#12718c') },
       uUnderColor: { value: new THREE.Color('#0c5c6b') },

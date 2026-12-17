@@ -229,8 +229,8 @@ export function createClimate(opts?: ClimateOptions) {
 
     const elev = sunElevation(phase)
     state.sunElevation = elev
-    // Sun tracks west across the day
-    state.sunAzimuth = 95 + phase * 170
+    // Oblique sunlight grazes the face of the volcanic ridge on the run-in.
+    state.sunAzimuth = 169 + phase * 170
 
     // Soft daylight curve — fully lit until the sun is low, holds through golden
     // hour, and only lets go once the sun is well down

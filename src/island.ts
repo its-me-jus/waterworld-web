@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { createCoastalTerrain } from './coastmesh'
+import { bedOnSand, coveOcclusion, kelpWrack } from './foreshore'
 import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometryUtils.js'
 import { bakePlant, createFoliage, plantTint, type PlantBake } from './foliage'
 import { barkTexture, barkUv, fernTexture, leafAtlas, leafCards, openUnderside, palmBarkTexture, shrinkCore } from './leaftex'
@@ -54,7 +55,7 @@ export type Island = {
    * depth. `rect` maps world xz to uv (xy = world min, zw = 1 / world size);
    * a texel is `range.x + value * range.y` metres.
    */
-  seabed: { texture: THREE.DataTexture; rect: THREE.Vector4; range: THREE.Vector2 }
+  seabed: { texture: THREE.DataTexture; rect: THREE.Vector4; range: THREE.Vector2; fine: number }
   /** Keep aerial perspective matched to the live horizon. */
   /** Horizon colour for the aerial perspective, and how thick it is (1 at sea level). */
   setHaze: (color: THREE.Color, scale?: number) => void
@@ -96,6 +97,7 @@ const PEAK = 178
 const SEA_CUT = 22
 /** Half-width of the canopy map, metres — the roof reaches about 300 out. */
 const CANOPY_EXTENT = 330
+type RoofCrown = { x: number; z: number; r: number; y: number; top: number }
 
 /**
  * The forest roof as a top-down map, for the shade under it (foliage.ts
@@ -103,21 +105,32 @@ const CANOPY_EXTENT = 330
  * footprint as a soft disc. g: the height of the roof's underside in metres,
  * carried a few metres past the crowns' edge, so a shadow slid toward the sun
  * from open ground at the edge of a gap still finds the roof it falls from.
+ * b: top height for soft shadows between neighbouring crowns. a: a broader,
+ * lower envelope of the same peaks, for skylight occlusion in the hollows.
  */
-function canopyMap(crowns: { x: number; z: number; r: number; y: number }[]) {
+function canopyMap(crowns: RoofCrown[]) {
   const N = 512
   const cell = (CANOPY_EXTENT * 2) / N
   const cover = new Float32Array(N * N)
   const height = new Float32Array(N * N)
+  const data = new Uint8Array(N * N * 4)
   for (const c of crowns) {
     const gx = (c.x + CANOPY_EXTENT) / cell
     const gz = (c.z + CANOPY_EXTENT) / cell
     const rr = c.r / cell
-    for (let j = Math.max(0, Math.floor(gz - rr)); j <= Math.min(N - 1, Math.ceil(gz + rr)); j++) {
-      for (let i = Math.max(0, Math.floor(gx - rr)); i <= Math.min(N - 1, Math.ceil(gx + rr)); i++) {
-        const d = Math.hypot(i + 0.5 - gx, j + 0.5 - gz) / rr
-        if (d >= 1) continue
+    const reach = rr * 1.75
+    const rise = Math.max(1, c.top - c.y)
+    for (let j = Math.max(0, Math.floor(gz - reach)); j <= Math.min(N - 1, Math.ceil(gz + reach)); j++) {
+      for (let i = Math.max(0, Math.floor(gx - reach)); i <= Math.min(N - 1, Math.ceil(gx + reach)); i++) {
+        const d2 = ((i + 0.5 - gx) ** 2 + (j + 0.5 - gz) ** 2) / (rr * rr)
+        if (d2 >= 1.75 * 1.75) continue
         const k = j * N + i
+        const broad = c.top - rise * (0.18 + 0.26 * d2)
+        data[k * 4 + 3] = Math.min(255, Math.max(data[k * 4 + 3], Math.round(broad)))
+        if (d2 >= 1) continue
+        const peak = c.top - rise * (0.08 + 0.62 * d2)
+        data[k * 4 + 2] = Math.min(255, Math.max(data[k * 4 + 2], Math.round(peak)))
+        const d = Math.sqrt(d2)
         const v = 1 - THREE.MathUtils.smoothstep(d, 0.6, 1)
         if (v > cover[k]) {
           cover[k] = v
@@ -138,12 +151,11 @@ function canopyMap(crowns: { x: number; z: number; r: number; y: number }[]) {
     }
     height.set(next)
   }
-  const data = new Uint8Array(N * N * 2)
   for (let k = 0; k < N * N; k++) {
-    data[k * 2] = Math.round(cover[k] * 255)
-    data[k * 2 + 1] = Math.round(THREE.MathUtils.clamp(height[k], 0, 255))
+    data[k * 4] = Math.round(cover[k] * 255)
+    data[k * 4 + 1] = Math.round(THREE.MathUtils.clamp(height[k], 0, 255))
   }
-  const tex = new THREE.DataTexture(data, N, N, THREE.RGFormat, THREE.UnsignedByteType)
+  const tex = new THREE.DataTexture(data, N, N, THREE.RGBAFormat, THREE.UnsignedByteType)
   tex.colorSpace = THREE.NoColorSpace
   tex.minFilter = THREE.LinearFilter
   tex.magFilter = THREE.LinearFilter
@@ -589,7 +601,7 @@ function palmFrond(
  * ones standing up in the middle, the main crown arching out and over, and a
  * couple of dead brown ones hanging against the trunk.
  */
-function palm(seed: number, fronds = 15) {
+function palm(seed: number, fronds = 15, hillside = false) {
   const rand = (n: number) => fbm(seed * 13.7 + n * 4.3, seed * 7.1 - n * 2.9)
   const height = 6.5 + rand(1) * 5
   const lean = (scatter(seed, 8.4) - 0.5) * height * 0.46
@@ -597,8 +609,10 @@ function palm(seed: number, fronds = 15) {
 
   // A row of vertices every thirty-odd centimetres, alternately proud and
   // sunk, so the trunk catches light in rings like old leaf scars
-  const rows = Math.max(10, Math.round(height / 0.34))
-  const trunk = new THREE.CylinderGeometry(0.17, 0.27, height, 8, rows)
+  // High above the broadleaf roof, a handful of rings is enough to carry
+  // the lean. Save the detailed leaf scars and fruit for the beach.
+  const rows = hillside ? 6 : Math.max(10, Math.round(height / 0.34))
+  const trunk = new THREE.CylinderGeometry(0.17, 0.27, height, hillside ? 6 : 8, rows)
   const pos = trunk.attributes.position
   for (let i = 0; i < pos.count; i++) {
     // Clamped: float error puts the cap a hair past 1, and pow() of a
@@ -620,19 +634,19 @@ function palm(seed: number, fronds = 15) {
   const crown = new THREE.Vector3(Math.cos(facing) * lean, height, -Math.sin(facing) * lean)
   const leaves: THREE.BufferGeometry[] = []
   const dead: THREE.BufferGeometry[] = []
-  const young = 3
-  const deadCount = 1 + (rand(4) > 0.5 ? 1 : 0)
+  const young = hillside ? 2 : 3
+  const deadCount = hillside ? 1 : 1 + (rand(4) > 0.5 ? 1 : 0)
   for (let i = 0; i < fronds + young + deadCount; i++) {
     const r = (n: number) => scatter(seed * 31 + i * 7 + n, 2.7)
     // Golden-angle bearings, so no two tiers stack their fronds in line
     const bearing = facing + i * 2.39996 + (r(1) - 0.5) * 0.3
     let frond: THREE.BufferGeometry
     if (i < young) {
-      frond = palmFrond(2.0 + r(2) * 0.8, 1.05 + r(3) * 0.3, 0.5 + r(4) * 0.4, seed + i, 9)
+      frond = palmFrond(2.0 + r(2) * 0.8, 1.05 + r(3) * 0.3, 0.5 + r(4) * 0.4, seed + i, hillside ? 5 : 9)
     } else if (i < young + fronds) {
-      frond = palmFrond(3.3 + r(2) * 1.4, 0.5 + r(3) * 0.4, 1.9 + r(4) * 0.7, seed + i, 14)
+      frond = palmFrond(3.3 + r(2) * 1.4, 0.5 + r(3) * 0.4, 1.9 + r(4) * 0.7, seed + i, hillside ? 7 : 14)
     } else {
-      frond = palmFrond(2.6 + r(2) * 0.8, -0.85 - r(3) * 0.35, 0.35, seed + i, 9)
+      frond = palmFrond(2.6 + r(2) * 0.8, -0.85 - r(3) * 0.35, 0.35, seed + i, hillside ? 5 : 9)
     }
     frond.rotateY(bearing)
     frond.translate(crown.x, crown.y - (i < young ? 0 : 0.12 + r(5) * 0.12), crown.z)
@@ -640,7 +654,7 @@ function palm(seed: number, fronds = 15) {
   }
 
   const nuts: THREE.BufferGeometry[] = []
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < (hillside ? 0 : 3); i++) {
     const nut = new THREE.IcosahedronGeometry(0.19, 0)
     nut.translate(
       crown.x + Math.cos(i * 2.1 + facing) * 0.28,
@@ -673,6 +687,7 @@ function leafMass(
   centre: THREE.Vector3,
   crown: THREE.Vector3,
   squash: number,
+  normalBlend = 0.65,
 ) {
   const base = new THREE.IcosahedronGeometry(r, detail)
   base.deleteAttribute('uv')
@@ -707,7 +722,7 @@ function leafMass(
     out.fromBufferAttribute(pos, i).sub(crown)
     out.y *= 1.4
     out.normalize()
-    n.lerp(out, 0.65).normalize()
+    n.lerp(out, normalBlend).normalize()
     nrm.setXYZ(i, n.x, n.y, n.z)
   }
   geo.setAttribute('aLeafShade', new THREE.BufferAttribute(shade, 1))
@@ -766,15 +781,25 @@ function broadleaf(seed: number) {
  * lumps, which is how a phone keeps a smooth core at a third of the cost.
  */
 function jungleCrown(seed: number, detail = 1, lumpDetail = detail) {
-  const crown = new THREE.Vector3(0, 0, 0)
-  const parts = [leafMass(0.92, detail, seed * 5 + 1, crown, crown, 0.62)]
+  // Keep the same four masses at both distances. In a spreading tree the
+  // limbs flatten and reach past the central leader. In an upright tree the
+  // limbs spiral up the leader, tightening as they climb.
+  const fan = seed % 5 === 0 || seed % 5 === 4
+  const upright = seed % 5 === 1
+  const crown = new THREE.Vector3(0, upright ? 0.1 : 0, 0)
+  const coreShape = fan ? 0.49 : upright ? 1.14 : 0.68
+  const sideShape = fan ? 0.54 : upright ? 0.94 : 0.75
+  const parts = [leafMass(upright ? 0.81 : 0.92, detail, seed * 5 + 1, crown, crown, coreShape)]
   const turn = scatter(seed, 5.5) * Math.PI * 2
   for (let i = 0; i < 3; i++) {
     const s = (n: number) => scatter(seed * 13 + i * 5 + n, 6.6)
-    const angle = turn + (i / 3) * Math.PI * 2 + (s(1) - 0.5) * 0.8
-    const out = 0.58 + s(2) * 0.3
-    const centre = new THREE.Vector3(Math.cos(angle) * out, (s(3) - 0.4) * 0.5, Math.sin(angle) * out)
-    parts.push(leafMass(0.5 + s(4) * 0.2, lumpDetail, seed * 5 + i + 2, centre, crown, 0.78))
+    const angle = turn + i * (upright ? 2.4 : 2.09) + (s(1) - 0.5) * 0.95
+    const out = (fan ? 0.75 : upright ? 0.64 - i * 0.1 : 0.56) + s(2) * 0.32
+    const lift = upright ? -0.16 + i * 0.32 : fan ? 0.1 : 0.06
+    const y = lift + (s(3) - 0.5) * (fan ? 0.32 : 0.59)
+    const centre = new THREE.Vector3(Math.cos(angle) * out, y, Math.sin(angle) * out)
+    const radius = 0.43 + s(4) * 0.28 + (fan ? 0.07 : 0)
+    parts.push(leafMass(radius, lumpDetail, seed * 5 + i + 2, centre, crown, sideShape, 0.39))
   }
   return mergeGeometries(parts, false) as THREE.BufferGeometry
 }
@@ -821,7 +846,7 @@ function deadTree(seed: number) {
  * same triangle budget, and coverage is what the eye reads — a hillside with
  * gaps between clumps looks mown no matter how good the clumps are.
  */
-function grassTuft(seed: number, scale = 1) {
+function grassTuft(seed: number, scale = 1, dune = false) {
   const rand = (n: number) => fbm(seed * 5.9 + n * 2.7, seed * 3.3 - n * 1.9)
   const blades: THREE.BufferGeometry[] = []
   // Narrow blades that keep their width and pinch at the tip. The old ones
@@ -831,8 +856,21 @@ function grassTuft(seed: number, scale = 1) {
   // `scale` is the strand's: dune grass is a hand or two high, not a metre, and
   // blades shrink in width a little more slowly than in height so a short tuft
   // doesn't turn to needles.
-  const count = 5 + Math.floor(rand(1) * 3)
+  const count = (dune ? 8 : 5) + Math.floor(rand(1) * 3)
   for (let i = 0; i < count; i++) {
+    if (dune) {
+      // A tight shared root, slender new leaves in the middle and longer
+      // wind-bent arcs on the outside. Give each one a distinct bearing.
+      const age = i / count
+      const h = (0.65 + scatter(seed + i, 4.2) * 0.7) * scale
+      const blade = leafBlade(0.018 + scatter(seed + i, 2.6) * 0.017, h, h * (0.17 + age * 0.64), 3, 0.52, true)
+      blade.rotateX(age * 0.6)
+      blade.translate(0, 0, age * 0.064)
+      blade.rotateY(seed + i * 2.4)
+      blade.rotateZ(-0.18)
+      blades.push(blade)
+      continue
+    }
     const h = (0.6 + rand(i + 2) * 1.2) * scale
     const blade = leafBlade(
       (0.075 + rand(i + 4) * 0.06) * (0.55 + 0.45 * scale),
@@ -954,20 +992,49 @@ function strawTint(geo: THREE.BufferGeometry, edge: number) {
   for (let i = 0; i < color.count; i++) color.setXYZ(i, color.getX(i) * r, color.getY(i) * g, color.getZ(i) * b)
 }
 
-/** A bleached plank or log washed up on the sand. */
-function driftwood(seed: number) {
-  const rand = (n: number) => fbm(seed * 11.3 + n * 2.4, seed * 4.7 - n * 6.1)
-  const len = 2.2 + rand(1) * 3.4
-  const geo = new THREE.CylinderGeometry(0.1 + rand(2) * 0.12, 0.14 + rand(3) * 0.14, len, 5, 1)
-  geo.rotateZ(Math.PI / 2)
-  const pos = geo.attributes.position
+/** Sun-bleached limb with a bent spine, a splintered end and snapped forks. */
+function driftwood(seed: number, low: boolean) {
+  const rand = (n: number) => scatter(seed, n * 2.4)
+  const len = 1.1 + rand(1) * 2.05
+  const radius = 0.09 + rand(2) * 0.085
+  const bow = (rand(3) - 0.5) * 0.52
+  const spine = (t: number) => new THREE.Vector3(
+    (t - 0.5) * len, radius * (0.32 + 0.24 * Math.sin(t * 5.6 + seed)), Math.sin(t * Math.PI) * bow,
+  )
+  const log = new THREE.CylinderGeometry(radius * 0.48, radius, len, low ? 6 : 8, low ? 3 : 5)
+  barkUv(log, len, 2)
+  const pos = log.attributes.position
   for (let i = 0; i < pos.count; i++) {
-    pos.setY(i, pos.getY(i) + Math.sin(pos.getX(i) * 2.2) * 0.08)
+    const t = pos.getY(i) / len + 0.5
+    const p = spine(t)
+    const y = pos.getX(i)
+    const z = pos.getZ(i)
+    // Use position so both copies of the seam and caps meet at the break.
+    const grain = Math.sin(y * 44 + z * 21 + seed)
+    const split = Math.abs(t - 0.5) > 0.49 ? radius * (0.69 * grain + 0.32 * z / radius) : 0
+    pos.setXYZ(i, p.x + split, p.y - y * (0.97 + grain * 0.13), p.z + z)
   }
-  geo.computeVertexNormals()
-  geo.rotateY(rand(4) * Math.PI * 2)
-  geo.rotateX((rand(5) - 0.5) * 0.25)
-  return geo
+  log.computeVertexNormals()
+  const parts: THREE.BufferGeometry[] = [log]
+  const count = low || rand(5) < 0.54 ? 1 : 2
+  for (let i = 0; i < count; i++) {
+    const p = spine(0.16 + i * 0.35 + rand(6 + i) * 0.24)
+    const length = (0.14 + rand(8 + i) * 0.15) * len
+    const fork = new THREE.CylinderGeometry(radius * 0.15, radius * 0.51, length, 5, 2)
+    barkUv(fork, length)
+    const fp = fork.attributes.position
+    for (let v = 0; v < fp.count; v++) {
+      const t = fp.getY(v) / length + 0.5
+      fp.setX(v, fp.getX(v) + t * t * length * 0.23)
+    }
+    fork.computeVertexNormals()
+    fork.translate(0, length * 0.5, 0)
+    fork.rotateX((i ? -1 : 1) * (1.02 + rand(10 + i) * 0.47))
+    fork.rotateZ(-0.72)
+    parts.push(fork.translate(p.x, p.y, p.z))
+  }
+  const geo = mergeGeometries(parts, false) as THREE.BufferGeometry
+  return geo.rotateY(rand(4) * Math.PI * 2)
 }
 
 /**
@@ -1144,76 +1211,18 @@ function boulder(seed: number) {
   return stoneGeometry(seed, 1.8 + fbm(seed * 10.2, seed * 6.6) * 2.8, 1)
 }
 
-/** Tide wrack — a low mat of washed-up weed on the wet sand. */
-function tideWrack(seed: number) {
-  const rand = (n: number) => fbm(seed * 5.4 + n * 3.3, seed * 7.1 - n * 1.6)
-  const parts: THREE.BufferGeometry[] = []
-  const clumps = 3 + Math.floor(rand(1) * 4)
-  for (let i = 0; i < clumps; i++) {
-    const w = 0.5 + rand(i + 2) * 0.9
-    const pad = new THREE.SphereGeometry(w * 0.5, 5, 3)
-    pad.scale(1, 0.18 + rand(i + 4) * 0.12, 0.7 + rand(i + 5) * 0.4)
-    pad.translate((rand(i + 6) - 0.5) * 1.4, 0.04, (rand(i + 7) - 0.5) * 1.4)
-    pad.rotateY(rand(i + 8) * Math.PI * 2)
-    parts.push(pad.toNonIndexed())
-  }
-  return mergeGeometries(parts, false) as THREE.BufferGeometry
-}
-
-/**
- * Dry wrack: the weed a storm left at the top of the beach, bleached and
- * matted. A flat disc for the body of the mat and a pile of curled ribbons
- * lying over it for the tangle, all low enough to walk over.
- */
-function dryWrack(seed: number, size: number, low: boolean) {
-  const rand = (n: number) => fbm(seed * 5.9 + n * 3.1, seed * 6.7 - n * 1.9)
-  const parts: THREE.BufferGeometry[] = []
-  const base = new THREE.CircleGeometry(0.18 + rand(1) * 0.12, 7)
-  base.rotateX(-Math.PI / 2)
-  base.translate((rand(2) - 0.5) * 0.3, 0.015, (rand(3) - 0.5) * 0.3)
-  parts.push(base.toNonIndexed())
-  const ribbons = low ? 9 + Math.floor(rand(4) * 4) : 16 + Math.floor(rand(4) * 8)
-  for (let i = 0; i < ribbons; i++) {
-    const s = (n: number) => scatter(seed + i * 7, 61.3 + n)
-    const len = 0.25 + s(0) * 0.45
-    const wide = 0.04 + s(1) * 0.05
-    const rib = new THREE.PlaneGeometry(wide, len, 1, low ? 2 : 4)
-    const pos = rib.attributes.position
-    const bend = (s(2) - 0.5) * 0.5
-    const arch = 0.015 + s(3) * 0.035
-    for (let v = 0; v < pos.count; v++) {
-      const t = pos.getY(v) / len
-      // a curl in plan and a hump in section, so it reads as weed and not a stick
-      pos.setX(v, pos.getX(v) + Math.sin(t * Math.PI * 1.6) * bend)
-      pos.setZ(v, Math.cos(t * Math.PI) * arch)
-    }
-    rib.rotateX(-Math.PI / 2 + (s(8) - 0.5) * 0.35)
-    rib.computeVertexNormals()
-    rib.rotateY(s(4) * Math.PI * 2)
-    rib.translate((s(5) - 0.5) * 0.9, 0.02 + s(6) * 0.06, (s(7) - 0.5) * 0.9)
-    parts.push(rib.toNonIndexed())
-  }
-  const mat = mergeGeometries(parts, false) as THREE.BufferGeometry
-  mat.scale(size, 1, size)
-  return mat
-}
-
-/**
- * Dry wrack's colour. The layer's own colour is the wet olive of the weed at
- * the waterline, so red goes up and blue down in the vertices, paler where a
- * strand lies over the mat and paler again on some mats than others.
- */
-function dryTint(geo: THREE.BufferGeometry, seed: number) {
-  const pos = geo.getAttribute('position') as THREE.BufferAttribute
-  const color = geo.getAttribute('color') as THREE.BufferAttribute
-  const straw = scatter(seed, 68.1)
-  const r = 3.0 + straw * 0.8
-  const g = 1.3 + straw * 0.5
-  const b = 0.8 + straw * 0.2
-  for (let i = 0; i < color.count; i++) {
-    const lift =
-      0.8 + Math.min(pos.getY(i) / 0.14, 1) * 0.35 + (fbm(pos.getX(i) * 13 + seed, pos.getZ(i) * 13) - 0.5) * 0.8
-    color.setXYZ(i, color.getX(i) * r * lift, color.getY(i) * g * lift, color.getZ(i) * b * lift)
+// Perspective against the wet sand: deep olive and bronze below the last
+// wash, sun-bleached gold above it. Each strip has its own exposed ridges.
+function tintWrack(geo: THREE.BufferGeometry, seed: number, dry: boolean) {
+  const pos = geo.getAttribute('position')
+  const col = geo.getAttribute('color')
+  const warm = scatter(seed, 68.1)
+  const r = dry ? 3.0 + warm : 1.35 + warm * 1.35
+  const g = dry ? 1.3 + warm * 0.5 : 0.95 + warm * 0.2
+  const b = dry ? 0.8 + warm * 0.2 : 0.62
+  for (let i = 0; i < pos.count; i++) {
+    const lift = 0.78 + pos.getY(i) * 4 + 0.12 * Math.sin(pos.getX(i) * 27 + pos.getZ(i) * 18)
+    col.setXYZ(i, col.getX(i) * r * lift, col.getY(i) * g * lift, col.getZ(i) * b * lift)
   }
 }
 
@@ -1344,17 +1353,22 @@ function zoneTint(geo: THREE.BufferGeometry, seed: number, y0: number, base: num
   }
 }
 
-/** Reeds / sea grass in the wet band — thin upright blades. */
+/** Taller reeds at the heart of a tussock, older leaves bending out to the sand. */
 function reedClump(seed: number) {
-  const rand = (n: number) => fbm(seed * 6.1 + n * 2.4, seed * 4.5 - n * 3.1)
+  const rand = (n: number) => scatter(seed, n * 3.7)
   const blades: THREE.BufferGeometry[] = []
-  const count = 6 + Math.floor(rand(1) * 5)
+  const count = 8 + Math.floor(rand(1) * 4)
+  const size = 0.52 + rand(2) * 0.69
+  const angle = rand(3) * Math.PI * 2
   for (let i = 0; i < count; i++) {
-    const h = 0.9 + rand(i + 2) * 1.4
-    const blade = leafBlade(0.07 + rand(i + 4) * 0.05, h, 0.12 + rand(i + 5) * 0.2, 2)
-    blade.rotateZ((rand(i + 6) - 0.5) * 0.28)
-    blade.rotateY(rand(i + 8) * Math.PI * 2)
-    blade.translate((rand(i + 10) - 0.5) * 0.7, 0, (rand(i + 12) - 0.5) * 0.7)
+    const t = i / (count - 1)
+    const h = size * (1.21 - t * 0.44) * (0.74 + rand(i + 10) * 0.48)
+    const bend = h * (0.09 + t * t * 0.67)
+    const blade = leafBlade(0.037 + rand(i + 23) * 0.036, h, bend, 3, 0.62, true)
+    blade.rotateZ((rand(i + 36) - 0.5) * 0.35)
+    blade.rotateX(t * 0.42)
+    blade.translate(0, 0, 0.11 * t)
+    blade.rotateY(angle + i * 2.4)
     blades.push(blade)
   }
   return mergeGeometries(blades, false) as THREE.BufferGeometry
@@ -1849,7 +1863,9 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
   // shear every row a little further than the last
   seabedTexture.unpackAlignment = 1
   seabedTexture.needsUpdate = true
+  const { geometry, heightOnMesh, fine } = createCoastalTerrain(SPAN, segments, surface, low)
   const seabedGrid = {
+    fine,
     texture: seabedTexture,
     // Texel centres sit on the grid points, half a texel in from the edge
     rect: new THREE.Vector4(
@@ -1861,7 +1877,6 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     range: new THREE.Vector2(SEABED_MIN, SEABED_SPAN),
   }
 
-  const geometry = createCoastalTerrain(SPAN, segments, surface, low)
   const position = geometry.attributes.position
 
   /**
@@ -2069,6 +2084,8 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
   group.add(terrain)
 
   // —— shoreline planting ————————————————————————————————————
+  const contact = coveOcclusion(COVE_X, COVE_Z, SPAN, low)
+  terrain.material.aoMap = contact.map
   // A trunk and the crown it carries have to be quoted the same wind budget,
   // or a gust pulls the crown off the top of the tree.
   const PALM_WIND = 0.3
@@ -2143,7 +2160,7 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
   const layOnGround = (geo: THREE.BufferGeometry, lx: number, lz: number) => {
     const e = 0.6
     groundTilt
-      .set(surface(lx - e, lz) - surface(lx + e, lz), 2 * e, surface(lx, lz - e) - surface(lx, lz + e))
+      .set(heightOnMesh(lx - e, lz) - heightOnMesh(lx + e, lz), 2 * e, heightOnMesh(lx, lz - e) - heightOnMesh(lx, lz + e))
       .normalize()
     return geo.applyQuaternion(groundQuat.setFromUnitVectors(groundUp, groundTilt))
   }
@@ -2166,7 +2183,7 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     palmFrond: { spread: 0.8, sway: 1, flutter: 0.8 },
     nut: { spread: 0.35, sway: 1 },
     broadTrunk: { spread: 0.5, sway: 1, rootShade: 0.28 },
-    canopy: { spread: 1, sway: 1, flutter: 0.55, underShade: 0.45, accent: 0.24 },
+    canopy: { spread: 0.85, sway: 1, flutter: 0.55, underShade: 0.45, accent: 0.08 },
     // Tight on value. A tuft is one pixel from out at sea, and a spread wide
     // enough to look varied underfoot puts the brightest of them a long way
     // above the hillside they stand on — which from that distance is not
@@ -2260,6 +2277,16 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     const baked = bakeFor(stone.geo, seed, SPECIES.rock)
     shadeStone(baked, seed, pale)
     if (zone) zoneTint(baked, seed, h - stone.sink, list === boulderParts ? 0.07 : 0.105)
+    if (!zone && !collide) {
+      // A small stone lies flush with the incline. Leave collision stones
+      // and large formations in their existing world coordinates.
+      const box = baked.boundingBox!
+      const thickness = box.max.y - box.min.y
+      contact.dab(lx, lz, Math.max(box.max.x - box.min.x, box.max.z - box.min.z) * 0.96, 0.88)
+      baked.translate(0, -stone.sink - thickness * 0.09, 0)
+      list.push(placeAt(layOnGround(baked, lx, lz), lx, heightOnMesh(lx, lz), lz, 0))
+      return
+    }
     list.push(placeAt(baked, lx, h, lz, stone.sink))
     if (!collide) return
     stone.geo.computeBoundingBox()
@@ -2703,7 +2730,7 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
       const pz = lz + (scatter(i * 7 + k, 32.3) - 0.5) * 2.4
       const ph = surface(px, pz)
       const seed = i * 7 + k + 7300
-      const pebble = stoneGeometry(seed, 0.1 + scatter(seed, 33.4) * 0.24, low ? 0 : 1)
+      const pebble = stoneGeometry(seed, 0.055 + scatter(seed, 33.4) ** 2 * 0.22, low ? 0 : 1)
       plantStone(rocks, pebble, seed, px, ph, pz, false, scatter(seed, 34.5) < 0.3)
     }
     drifts++
@@ -2734,7 +2761,7 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
       const seed = i * 9 + k + 9300
       // Mostly gravel, a cobble now and then
       const big = scatter(seed, 47.7) > 0.94
-      const r = big ? 0.26 + scatter(seed, 48.8) * 0.18 : 0.07 + scatter(seed, 48.8) * 0.2
+      const r = big ? 0.21 + scatter(seed, 48.8) * 0.15 : 0.045 + scatter(seed, 48.8) ** 2 * 0.16
       plantStone(rocks, stoneGeometry(seed, r, big ? 2 : low ? 0 : 1), seed, px, ph, pz, false, scatter(seed, 49.9) < 0.3)
     }
     coveDrifts++
@@ -2751,7 +2778,9 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     if (h < 0.6 || h > 5) continue
     const slope = Math.abs(surface(lx + 5, lz) - h) + Math.abs(surface(lx, lz + 5) - h)
     if (slope > 3.2) continue
-    plant(wood, driftwood(i + 90), i + 90, SPECIES.wood, lx, h, lz, 0.08)
+    const log = bakeFor(driftwood(i + 90, low), i + 90, SPECIES.wood)
+    wood.push(bedOnSand(log, lx, lz, heightOnMesh, 0.025, 0.11))
+    contact.trace(log, 0.34, 0.76)
   }
 
   // Fallen coconuts: one or two under each palm that stands on sand, husk
@@ -2782,7 +2811,8 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
         for (let v = 0; v < col.count; v++) {
           col.setXYZ(v, col.getX(v) * darkBrown.r * 3.2, col.getY(v) * darkBrown.g * 3.2, col.getZ(v) * darkBrown.b * 3.2)
         }
-        wood.push(placeAt(baked, nx, surface(nx, nz), nz, 0.07))
+        wood.push(placeAt(baked, nx, heightOnMesh(nx, nz), nz, -0.075))
+        contact.dab(nx, nz, 0.36, 0.82)
       }
       fallen++
     }
@@ -2797,7 +2827,11 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     const lz = coveBias ? COVE_Z + (scatter(i, 6.6) - 0.5) * 120 : Math.sin(angle) * radius
     const h = surface(lx, lz)
     if (h < 0.15 || h > 2.4) continue
-    plant(wrackParts, tideWrack(i + 1700), i + 1700, SPECIES.wrack, lx, h, lz, 0.02)
+    const seed = i + 1700
+    const mat = bakeFor(kelpWrack(seed, 0.76 + scatter(i, 75.3) * 0.66, false, low), seed, SPECIES.wrack)
+    tintWrack(mat, seed, false)
+    wrackParts.push(bedOnSand(mat, lx, lz, heightOnMesh, 0.005, 0.055).toNonIndexed())
+    contact.trace(mat, 0.14, 0.6)
   }
 
   // Shore life along the high-tide line, all the way round. The wet wrack
@@ -2847,9 +2881,10 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
       const nearSwash = 1 - THREE.MathUtils.smoothstep(h, 2.6, 6.2)
       if (scatter(i, 72.2) > (0.12 + drift * 0.6) * (0.25 + nearSwash * 0.75)) continue
       const seed = i + 11700
-      const mat = bakeFor(dryWrack(seed, 0.8 + scatter(i, 73.3) * 0.9, low), seed, SPECIES.wrack)
-      dryTint(mat, seed)
-      wrackParts.push(placeAt(layOnGround(mat, lx, lz), lx, h, lz, 0.015))
+      const mat = bakeFor(kelpWrack(seed, 0.76 + scatter(i, 73.3) * 0.74, true, low), seed, SPECIES.wrack)
+      tintWrack(mat, seed, true)
+      wrackParts.push(bedOnSand(mat, lx, lz, heightOnMesh, 0.005, 0.07).toNonIndexed())
+      contact.trace(mat, 0.14, 0.58)
       dryMats++
     }
 
@@ -2858,13 +2893,17 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     const siteWanted = low ? 16 : 70
     let sites = 0
     let shells = 0
-    for (let i = 0; i < 9000 && sites < siteWanted; i++) {
-      const spot = beachSpot(i, 81.1, 7)
+    // Reserve a few pockets on the landing strand within the same budget.
+    for (let i = -5; i < 9000 && sites < siteWanted; i++) {
+      const spot = i < 0
+        ? { lx: COVE_X - 5.5 + i * 1.54, lz: COVE_Z + 14 + i * 3.28 }
+        : beachSpot(i, 81.1, 7)
       if (!spot) continue
-      const { lx, lz, h } = spot
-      if (h < 1.5 || h > 5.5) continue
+      const { lx, lz } = spot
+      const h = heightOnMesh(lx, lz)
+      if (h < 1.1 || h > 5.5) continue
       const near = 1 - THREE.MathUtils.smoothstep(h, 2.2, 5.5)
-      if (scatter(i, 82.2) > 0.15 + near * 0.85) continue
+      if (i >= 0 && scatter(i, 82.2) > 0.15 + near * 0.85) continue
       const n = (low ? 2 : 4) + Math.floor(scatter(i, 83.3) * (low ? 3 : 5))
       for (let k = 0; k < n; k++) {
         const px = lx + (scatter(i * 9 + k, 84.1) - 0.5) * 3.2
@@ -2875,7 +2914,8 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
         const kind = Math.floor(scatter(seed, 85.5) * 3)
         const shell = bakeFor(shellGeometry(seed, kind, 0.08 + scatter(seed, 86.3) * 0.05).toNonIndexed(), seed, SPECIES.wrack)
         shellTint(shell, seed)
-        wrackParts.push(placeAt(layOnGround(shell, px, pz), px, ph, pz, 0.01))
+        wrackParts.push(placeAt(layOnGround(shell, px, pz), px, heightOnMesh(px, pz), pz, 0.008))
+        contact.dab(px, pz, 0.145, 0.72)
         shells++
       }
       sites++
@@ -2896,7 +2936,10 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     if (h < 0.3 || h > 3.2) continue
     const slope = Math.abs(surface(lx + 3, lz) - h) + Math.abs(surface(lx, lz + 3) - h)
     if (slope > 2.8) continue
-    plant(reedParts, reedClump(i + 1800), i + 1800, SPECIES.reed, lx, h, lz, 0.02)
+    const reeds = bakeFor(reedClump(i + 1800), i + 1800, SPECIES.reed)
+    strawTint(reeds, scatter(i, 10.9) * 0.48)
+    reedParts.push(placeAt(reeds, lx, heightOnMesh(lx, lz), lz, 0.045))
+    contact.dab(lx, lz, 0.38, 0.61)
   }
 
   // Dune scrub — sits where sand turns green, softens the colour cliff, and
@@ -3006,11 +3049,14 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     const tufts = edge > 0.35 && scatter(i, 12.8) > 0.45 ? 2 : 1
     for (let k = 0; k < tufts; k++) {
       const seed = i + 500 + k * 90000
-      const tuft = bakeFor(grassTuft(seed, 0.4 + 0.6 * (1 - edge) - k * 0.08), seed, SPECIES.grass)
+      const dune = edge > 0.8
+      const tuft = bakeFor(grassTuft(seed, 0.4 + 0.6 * (1 - edge) - k * 0.08, dune), seed, SPECIES.grass)
       if (edge > 0.05) strawTint(tuft, edge)
       const ox = k ? (scatter(i, 13.9) - 0.5) * 0.9 : 0
       const oz = k ? (scatter(i, 14.1) - 0.5) * 0.9 : 0
-      grassParts.push(placeAt(tuft, lx + ox, surface(lx + ox, lz + oz), lz + oz, 0.02))
+      const px = lx + ox, pz = lz + oz
+      if (dune) contact.dab(px, pz, 0.28, 0.73)
+      grassParts.push(placeAt(tuft, px, dune ? heightOnMesh(px, pz) : surface(px, pz), pz, dune ? 0.04 : 0.02))
     }
   }
 
@@ -3084,8 +3130,62 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     }
   }
 
-  /** Every roof crown's footprint and underside height, for the canopy map. */
-  const roof: { x: number; z: number; r: number; y: number }[] = []
+  const roof: RoofCrown[] = []
+
+  // Each stand has its own colour, shared by the leaves, core and distant
+  // silhouette. Wet gullies run cool; sunlit regrowth has yellow-green tips.
+  // Bake it once so the light budget gets the same variation as desktop.
+  const crownSpecies = { ...SPECIES.canopy, spread: 0.78, accent: 0 }
+  type CrownPlacement = {
+    seed: number
+    place: THREE.Matrix4
+    size: number
+    stretch: number
+    wide: number
+    turn: number
+    centreY: number
+    deep: number
+    radius: number
+    underside: number
+  }
+  function plantCrown(
+    core: THREE.BufferGeometry, far: THREE.BufferGeometry, cards: THREE.BufferGeometry, placement: CrownPlacement,
+  ) {
+    const { seed, place, size, stretch, wide, turn, centreY, deep, radius, underside } = placement
+    const x = place.elements[12]
+    const z = place.elements[14]
+    const stand = fbm(x * 0.021 - 14.7, z * 0.021 + 37.4)
+    const cool = THREE.MathUtils.smoothstep(stand + valleyAt(x, z) * 0.19, 0.29, 0.73)
+    const red = deep * (1.57 - cool * 0.68)
+    const green = deep * (0.96 - cool * 0.1)
+    const blue = deep * (0.89 + cool * 0.28)
+    let peak = 0
+    for (const [template, list] of [
+      [core, jungleCanopy], [far, jungleFar], [cards, jungleLeaves],
+    ] as const) {
+      const geo = template.clone()
+      geo.scale(size * wide, size * stretch, size / wide)
+      geo.rotateY(turn)
+      geo.translate(0, centreY, 0)
+      bakeFor(geo, seed, crownSpecies, centreY + size * stretch * 0.65)
+      if (template === far && geo.boundingBox) peak = geo.boundingBox.max.y
+      const color = geo.getAttribute('color') as THREE.BufferAttribute
+      const pos = geo.getAttribute('position')
+      const lift = 1 / (size * stretch)
+      for (let i = 0; i < color.count; i++) {
+        const tip = THREE.MathUtils.clamp((pos.getY(i) - centreY) * lift, -0.55, 0.85)
+        color.setXYZ(i,
+          color.getX(i) * red * (1 + tip * 0.44),
+          color.getY(i) * green * (1 + tip * 0.19),
+          color.getZ(i) * blue * (1 - tip * 0.16),
+        )
+      }
+      // Cell assignment must match in each version, including overhanging sprays.
+      geo.userData = { at: [x, z] }
+      list.push(geo.applyMatrix4(place))
+    }
+    roof.push({ x, z, r: radius, y: underside, top: peak + place.elements[13] })
+  }
 
   // —— closed forest ——————————————————————————————————————————
   // The roof over the slopes: crowns on a jittered grid wherever forestCover
@@ -3151,29 +3251,17 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
         const gully = valleyAt(lx, lz) * THREE.MathUtils.smoothstep(Math.hypot(lx, lz), 25, 95)
         const deep = (0.66 + scatter(seed, 7.3) * 0.28) * (1.06 - 0.3 * gully)
         // Taller on a slope too, so each crown reaches up to the row above
-        const stretch = (0.85 + scatter(seed, 6.1) * 0.3) * (1 + 0.45 * pitch)
+        const stretch = (0.77 + scatter(seed, 6.1) * 0.52) * (1 + 0.4 * pitch)
+        const wide = 0.83 + scatter(seed, 6.3) * 0.38
         const turn = scatter(seed, 6.7) * Math.PI * 2
-        const k = seed % templates.length
-        for (const [template, list] of [
-          [templates[k], jungleCanopy],
-          [farTemplates[k], jungleFar],
-          [leafTemplates[k], jungleLeaves],
-        ] as const) {
-          const geo = template.clone()
-          geo.scale(size, size * stretch, size)
-          geo.rotateY(turn)
-          geo.translate(0, trunkH + size * 0.45, 0)
-          bakeFor(geo, seed, SPECIES.canopy, trunkH + size * 1.1)
-          const color = geo.getAttribute('color') as THREE.BufferAttribute
-          for (let i = 0; i < color.count; i++) {
-            color.setXYZ(i, color.getX(i) * deep, color.getY(i) * deep, color.getZ(i) * deep)
-          }
-          // (clone() shares the template's userData object, so it gets its own)
-          geo.userData = { at: [lx, lz] }
-          list.push(geo.applyMatrix4(place))
-        }
+        const k = Math.floor(scatter(seed, 6.9) * templates.length)
         // Regrowth is thin and low, so it takes some of the sun, not all of it
-        roof.push({ x: lx, z: lz, r: size * (1.05 - 0.35 * young), y: h - 0.2 + trunkH + size * 0.1 })
+        plantCrown(templates[k], farTemplates[k], leafTemplates[k], {
+          seed, place, size, stretch, wide, turn, deep,
+          centreY: trunkH + size * 0.45,
+          radius: size * (1.05 - 0.35 * young),
+          underside: h - 0.2 + trunkH + size * 0.1,
+        })
         const bole = trunkH + size * 0.4
         const trunk = new THREE.CylinderGeometry(0.1 + size * 0.02, 0.2 + size * 0.04, bole, 10, 1, true)
         barkUv(trunk, bole, 2)
@@ -3186,11 +3274,8 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
   }
 
   // —— emergents and valley palms ————————————————————————————
-  // The roof is the same dome a few thousand times. Real rainforest has a few
-  // trees that stand well clear of it — wide flat-topped ones and tall rounded
-  // ones — and on a Polynesian slope the gullies are lined with coconut palms
-  // that stand up through the green. Both break the skyline that, from the
-  // sea, is otherwise a single smooth bumpy line.
+  // A few taller trees stand well clear of the roof. In the gullies, coconut
+  // palms break through the green and interrupt the skyline seen from the sea.
   {
     const crownTemplates = Array.from({ length: low ? 3 : 5 }, (_, k) =>
       jungleCrown(k + 7300, low ? 1 : 2, low ? 1 : 2),
@@ -3230,24 +3315,12 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
       const deep = 0.8 + scatter(seed, 67.7) * 0.25
       const turn = scatter(seed, 68.8) * Math.PI * 2
       const k = seed % crownTemplates.length
-      for (const [template, list] of [
-        [crownTemplates[k], jungleCanopy],
-        [crownFar[k], jungleFar],
-        [crownLeaves[k], jungleLeaves],
-      ] as const) {
-        const geo = template.clone()
-        geo.scale(size * wide, size * stretch, size / wide)
-        geo.rotateY(turn)
-        geo.translate(0, trunkH + size * stretch * 0.45, 0)
-        bakeFor(geo, seed, SPECIES.canopy, trunkH + size * stretch * 1.1)
-        const color = geo.getAttribute('color') as THREE.BufferAttribute
-        for (let v = 0; v < color.count; v++) {
-          color.setXYZ(v, color.getX(v) * deep, color.getY(v) * deep, color.getZ(v) * deep)
-        }
-        geo.userData = { at: [lx, lz] }
-        list.push(geo.applyMatrix4(place))
-      }
-      roof.push({ x: lx, z: lz, r: size * wide * 1.05, y: h - 0.3 + trunkH + size * stretch * 0.1 })
+      plantCrown(crownTemplates[k], crownFar[k], crownLeaves[k], {
+        seed, place, size, stretch, wide, turn, deep,
+        centreY: trunkH + size * stretch * 0.45,
+        radius: size * wide * 1.05,
+        underside: h - 0.3 + trunkH + size * stretch * 0.1,
+      })
       const bole = trunkH + size * stretch * 0.3
       const trunk = new THREE.CylinderGeometry(0.4 + size * 0.035, 0.8 + size * 0.07, bole, 8, 1, true)
       barkUv(trunk, bole, 3)
@@ -3255,9 +3328,22 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
       jungleTrunks.push(bakeFor(trunk, seed, SPECIES.broadTrunk).applyMatrix4(place))
     }
 
-    // Palms up the valleys, half as tall again as the beach ones
+    // Tall coconut palms rise through the broadleaf roof. Height varies
+    // independently from spread, so the tallest trunks stay slender.
     const valleyPalmWanted = low ? 16 : 46
     let valleyPalms = 0
+    const highPalm = (x: number, z: number, y: number, seed: number, height: number) => {
+      const tree = palm(seed, low ? 8 : 10, true)
+      const spread = 1.55 + scatter(seed, 73.3) * 0.43
+      const place = new THREE.Matrix4().compose(
+        new THREE.Vector3(x, y - 0.32, z),
+        new THREE.Quaternion(),
+        new THREE.Vector3(spread, height / tree.height, spread),
+      )
+      plantPalm(tree, seed, place)
+      spots.push({ x, z })
+      valleyPalms++
+    }
     for (let i = 0; i < 9000 && valleyPalms < valleyPalmWanted; i++) {
       const angle = i * 2.39996 + 1.3
       const radius = 70 + Math.sqrt((i % 2500) / 2500) * 190
@@ -3270,16 +3356,34 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
       if (slope > 0.7) continue
       if (spots.some((p) => Math.hypot(p.x - lx, p.z - lz) < 12)) continue
       if (pathPoints.some(([px, pz]) => Math.hypot(px - lx, pz - lz) < 6)) continue
-      spots.push({ x: lx, z: lz })
-      const tree = palm(i + 9100, low ? 9 : 13)
-      const scale = 1.45 + scatter(i, 73.3) * 0.5
-      const place = new THREE.Matrix4().compose(
-        new THREE.Vector3(lx, h - 0.3, lz),
-        new THREE.Quaternion(),
-        new THREE.Vector3(scale, scale, scale),
-      )
-      plantPalm(tree, i + 9100, place)
-      valleyPalms++
+      highPalm(lx, lz, h, i + 9100, 16 + scatter(i, 73.3) * 8)
+    }
+    // On the seaward flanks, let a few groves break the skyline in
+    // loose, uneven groups. Keep the cove itself and the inland path open.
+    // These are scenery, independent of the playable beach palm list.
+    const groves = low ? 5 : 11
+    for (let g = 0; g < groves; g++) {
+      const bearing = COVE_BEARING + ((g + scatter(g, 76.1)) / groves - 0.5) * 3.2
+      const radius = 156 + scatter(g, 76.2) * 67
+      const want = 3 + (scatter(g, 76.3) > 0.55 ? 1 : 0)
+      let count = 0
+      for (let j = 0; j < 30 && count < want; j++) {
+        const seed = 19300 + g * 30 + j
+        const a = j * 2.39996 + g
+        const d = 4 + scatter(seed, 76.4) * 14
+        const x = Math.cos(bearing) * radius + Math.cos(a) * d
+        const z = Math.sin(bearing) * radius + Math.sin(a) * d
+        const h = surface(x, z)
+        if (h < 5 || h > 85 || forestCover(x, z) < 0.5) continue
+        if (Math.hypot(x - COVE_X, z - COVE_Z) < 70) continue
+        if (Math.hypot(surface(x + 3, z) - surface(x - 3, z), surface(x, z + 3) - surface(x, z - 3)) > 4.5) continue
+        if (spots.some((p) => Math.hypot(p.x - x, p.z - z) < 7)) continue
+        if (pathPoints.some(([px, pz]) => Math.hypot(px - x, pz - z) < 8)) continue
+        if (roof.some((p) => (p.x - x) ** 2 + (p.z - z) ** 2 < 3)) continue
+        const tall = count === 0 ? 24 : 16
+        highPalm(x, z, h, seed, tall + scatter(seed, 76.5) * 6)
+        count++
+      }
     }
     if (import.meta.env.DEV) {
       ;(window as unknown as Record<string, unknown>).__islandEmergents = { crowns: spots.length - valleyPalms, palms: valleyPalms, spots: spots.map((p) => [Math.round(p.x), Math.round(p.z)]) }
@@ -3396,6 +3500,8 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     transmit?: number
     /** Shaded by the canopy map; see FoliageParams. */
     underRoof?: boolean
+    /** Cast and receive soft shadows within the forest roof. */
+    crownShade?: boolean
     /** Core drops out seen close from below; see FoliageParams. */
     openBelow?: boolean
   }[] = [
@@ -3464,8 +3570,9 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     // still throw real dappled shadow. It is also most of a depth pass saved.
     {
       parts: jungleCanopy,
-      color: 0x44752a,
-      roughness: 0.62,
+      crownShade: true,
+      color: 0x407832,
+      roughness: 0.76,
       wind: BROAD_WIND,
       translucency: 0.85,
       throughColor: '#bfdd6a',
@@ -3480,7 +3587,8 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     },
     {
       parts: jungleLeaves,
-      color: 0x67aa41,
+      crownShade: true,
+      color: 0x63ab49,
       // Rougher than the lumps: a flat card takes the sky's sheen as one
       // pale sheet, where a real spray scatters it leaf by leaf
       roughness: 0.88,
@@ -3500,8 +3608,9 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     // The same roof from out at sea, swapped in where the near one drops out
     {
       parts: jungleFar,
-      color: 0x528a33,
-      roughness: 0.62,
+      crownShade: true,
+      color: 0x4d8d3c,
+      roughness: 0.77,
       wind: BROAD_WIND,
       translucency: 0.85,
       throughColor: '#bfdd6a',
@@ -3608,7 +3717,7 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     // coral cobbles are lifted back up in shadeStone, so these stay dark
     { parts: rocks, color: 0x5f5a54, roughness: 0.9, fill: stoneFill, underRoof: true },
     { parts: boulderParts, color: 0x4d4a47, roughness: 0.92, fill: stoneFill, underRoof: true },
-    { parts: wood, color: 0xa08a6a, roughness: 1, fill: woodFill },
+    { parts: wood, color: 0xd9c8aa, roughness: 0.91, map: bark, fill: woodFill },
     { parts: fallenParts, color: 0x63513a, roughness: 1, fill: woodFill, underRoof: true },
     { parts: deadParts, color: 0xa89b86, roughness: 1, wind: 0.05, fill: woodFill, underRoof: true },
     // Reef coral: only matters once you are near enough to swim over it or
@@ -3688,6 +3797,7 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
       alphaTest: layer.alphaTest ?? 0,
       transmit: layer.transmit,
       underRoof: layer.underRoof,
+      crownShade: layer.crownShade,
       openBelow: layer.openBelow,
       ...(layer.fill ?? skylight),
     })
