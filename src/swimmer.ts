@@ -711,7 +711,11 @@ export function createSwimmer(camera: THREE.Camera) {
     groundSampler = sample
   }
 
-  function update(dt: number, time: number, frame: PlayerFrame, pitch: number, roll: number, tracking = false) {
+  function update(dt: number, time: number, frame: PlayerFrame, pitch: number, roll: number, tracking = false, crouch = 0) {
+    // Match the eye-height easing in player.ts. Bring the shoulders forward
+    // as the hips sit back, keeping the mask level and over the feet.
+    const low = frame.walking ? THREE.MathUtils.smoothstep(crouch, 0, 1) : 0
+    const lean = low * 0.61
     // Head can look anywhere; the body only partly follows
     rig.rotation.x = -pitch
     rig.rotation.z = -roll * 0.55
@@ -768,14 +772,15 @@ export function createSwimmer(camera: THREE.Camera) {
     const walkLean = walkAmt * 0.05
     const walkSway = Math.sin(cycle) * 0.045 * walkAmt
 
-    body.rotation.x = -prone + breastPulse - walkLean
+    body.rotation.x = -prone + breastPulse - walkLean - lean
     // In prone posture the collar-to-hip axis is local Y. Roll about
     // that axis so the recovering shoulder actually lifts from the water.
     body.rotation.y = crawlRoll + Math.cos(cycle) * 0.10 * walkAmt
     body.rotation.z = walkSway
     hips.rotation.y = -Math.cos(cycle) * 0.19 * walkAmt - crawlRoll * 0.40
     body.position.y = -0.23 + breathe - 0.032 * walkAmt * (0.5 + 0.5 * Math.cos(cycle * 2))
-    hood.rotation.x = prone * 0.62
+    body.position.z = 0.23 - 0.13 * low
+    hood.rotation.x = prone * 0.62 + lean
     hood.rotation.y = -body.rotation.y * 0.55 + Math.pow(Math.max(0, Math.sin(cycle)), 2) * 0.58 * wCrawl
     armRoot.position.copy(body.position)
     armRoot.rotation.copy(body.rotation)
@@ -795,6 +800,14 @@ export function createSwimmer(camera: THREE.Camera) {
       samplePose(BREAST, frame.stroke, poseBreast)
       samplePose(REST, restPhase + arm.offset * 0.5, poseRest)
       samplePose(WALK, frame.stroke + arm.offset, poseWalk)
+      // Short, bent-arm swings outside the knees for balance.
+      poseRest.elbow += (1.05 - arm.sign * 0.13) * low
+      poseRest.spread += 0.15 * low
+      poseWalk.swing *= 1 - 0.45 * low
+      poseWalk.elbow += 0.96 * low
+      poseWalk.spread += 0.16 * low
+      poseWalk.twist -= 0.21 * low
+      poseRest.twist -= 0.21 * low
 
       // Clavicle follows the stroke at a fraction — shoulders rise into the
       // reach and dip into the pull instead of staying pinned to the camera
@@ -862,11 +875,11 @@ export function createSwimmer(camera: THREE.Camera) {
 
       // Stride: knee folds through the swing, plants straight for the stance
       sampleLeg(STRIDE, frame.stroke + i * 0.5, stridePose)
-      const walkHip = stridePose.hip * walkAmt
-      const walkKnee = stridePose.knee * walkAmt
+      const walkHip = stridePose.hip * walkAmt * (1 - 0.55 * low) + lean + 1.48 * low
+      const walkKnee = stridePose.knee * walkAmt * (1 - 0.84 * low) + 2.05 * low
 
       leg.hip.rotation.x = flutterHip * wCrawl + legWhip.hip * wBreast + treadHip * treadW + walkHip
-      leg.hip.rotation.z = leg.sign * (legWhip.spread * wBreast + 0.03 * walkAmt)
+      leg.hip.rotation.z = leg.sign * (legWhip.spread * wBreast + 0.03 * walkAmt + 0.13 * low)
       leg.knee.rotation.x = -(flutterKnee * wCrawl + legWhip.knee * wBreast + treadKnee * treadW + walkKnee)
       leg.ankle.rotation.x = damp(leg.ankle.rotation.x,
         -(body.rotation.x + leg.hip.rotation.x + leg.knee.rotation.x) * walking
@@ -875,14 +888,27 @@ export function createSwimmer(camera: THREE.Camera) {
 
     // Lift planted feet out of the actual terrain, folding hip and knee rather
     // than translating a detached boot. Swinging feet retain their clearance.
-    if (groundSampler && frame.walking && Math.abs(camera.position.y - frame.groundY - 1.62) < 0.18) {
+    if (groundSampler && frame.walking && Math.abs(camera.position.y - frame.groundY - 1.62 + 0.52 * low) < 0.18) {
       rig.updateWorldMatrix(true, true)
       for (const leg of legs) {
         leg.ankle.getWorldPosition(footWorld)
+        let clearance = 0, heel = 0
+        if (low > 0) {
+          // Stagger the boots at rest. Each travels forward during the
+          // first half-stride and touches down at the regular footfall.
+          const lead = leg.sign * (0.066 * (1 - walkAmt) - Math.cos(cycle) * 0.21 * walkAmt)
+          targetLocal.set(leg.sign * 0.14, 0, 0.23 - lead).applyMatrix4(rig.matrixWorld)
+          footWorld.x = THREE.MathUtils.lerp(footWorld.x, targetLocal.x, low)
+          footWorld.z = THREE.MathUtils.lerp(footWorld.z, targetLocal.z, low)
+          // Roll the trailing boot onto its toe rather than over-flexing
+          // the ankle. The toe is about 13 cm forward of the ankle joint.
+          heel = 0.45 * THREE.MathUtils.smoothstep(-lead, 0.04, 0.21)
+          clearance = Math.max(0, leg.sign * Math.sin(cycle)) * 0.065 * walkAmt + 0.13 * Math.sin(heel)
+        }
         const floor = groundSampler(footWorld.x, footWorld.z)
         const lift = THREE.MathUtils.clamp(floor + 0.05 - footWorld.y, 0, 0.18)
-        if (lift <= 0 || !Number.isFinite(floor)) continue
-        footWorld.y += lift
+        if ((!low && lift <= 0) || !Number.isFinite(floor)) continue
+        footWorld.y = THREE.MathUtils.lerp(footWorld.y + lift, floor + 0.05 + clearance, low)
         targetLocal.copy(footWorld)
         leg.hip.parent!.worldToLocal(targetLocal)
         targetLocal.sub(leg.hip.position)
@@ -892,7 +918,7 @@ export function createSwimmer(camera: THREE.Camera) {
           - Math.atan2(0.385 * Math.sin(knee), 0.4 + 0.385 * Math.cos(knee))
         leg.hip.rotation.x = THREE.MathUtils.lerp(leg.hip.rotation.x, hip, walkBlend)
         leg.knee.rotation.x = THREE.MathUtils.lerp(leg.knee.rotation.x, knee, walkBlend)
-        leg.ankle.rotation.x = -(body.rotation.x + leg.hip.rotation.x + leg.knee.rotation.x) * walkBlend
+        leg.ankle.rotation.x = -(body.rotation.x + leg.hip.rotation.x + leg.knee.rotation.x + heel * low) * walkBlend
       }
     }
   }

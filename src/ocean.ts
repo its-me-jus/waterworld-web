@@ -184,6 +184,9 @@ uniform vec3 uShallowColor;
 uniform vec3 uUnderColor;
 uniform vec3 uSunColor;
 uniform vec3 uSunDir;
+uniform vec3 uSolarDir; // The physical sun even after uSunDir switches to the moon.
+uniform vec3 uStrikeDir;
+uniform float uStrikePower;
 uniform vec3 uCameraPos;
 uniform vec3 uHorizonColor;
 uniform vec4 uCavePool;
@@ -588,6 +591,11 @@ void main() {
   float ao = 0.68 + 0.32 * smoothstep(-2.0, 1.4, vWorldPos.y - uTide);
   color *= mix(ao, 0.98 + dot(wind, L.xz) * 1.20, high);
 
+  // The low sun paints two scales of reflection. Broad colour lingers
+  // after the disc sinks, but individual facets stop glinting at sunset.
+  float sunset = smoothstep(-.145, .035, uSolarDir.y) *
+                 (1. - smoothstep(.14, .43, uSolarDir.y)) * (1. - smoothstep(.12, .79, storm));
+  vec3 keyTint = mix(uSunColor, vec3(1., .51, .17), sunset * smoothstep(-.05, .01, uSolarDir.y));
   // Conserve a little headroom in sun glitter. The old unbounded GGX
   // spike + bloom turned a third of the scene white at sunrise.
   float rough = mix(0.085, 0.21, clamp(dist * 0.006, 0.0, 1.0));
@@ -595,7 +603,7 @@ void main() {
   rough = mix(rough, 0.26, shallow);
   float glint = ggx(N, V, L, rough) * mix(0.21, 0.012, high);
   float glare = glint / (1.0 + glint * mix(0.53, 1.75, high));
-  color += uSunColor * glare * (1.0 - 0.89 * shallow) * (1.0 - 0.75 * storm);
+  color += keyTint * glare * (1.0 - 0.89 * shallow) * (1.0 - 0.75 * storm);
 
   // Wind combs the foam into broken streaks. The same filtering as the
   // normal keeps the foam steady in the long aerial shot.
@@ -642,7 +650,45 @@ void main() {
   // Facets tilted toward the key throw small broken highlights back
   // across the lagoon. Only the outer lip gets a continuous whitecap.
   float sparkle = pow(max(0., dot(reflect(-L, N), V)), 84.);
-  color += uSunColor * sparkle * (.15 + .54 * froth.a) * shallow * (1. - storm) * (1. - high);
+  color += keyTint * sparkle * (.15 + .54 * froth.a) * shallow * (1. - storm) * (1. - high);
+
+  // Both light paths follow the world-space wave normal, including tilted
+  // crests and rain rings. Reuse the filtered wind samples for a broken
+  // reflection all the way out to the horizon, even when the mesh flattens.
+  if (sunset > .001 || uStrikePower > .001) {
+    vec2 eye = -V.xz / max(length(V.xz), .001);
+    vec2 side = vec2(-eye.y, eye.x);
+    float slope = dot(side, R.xz) + dot(wind, side) * .22;
+    float ripple = froth.a - .5 + .62 * (streak - .5);
+    float breakUp = smoothstep(-.13, .31, ripple + .7 * dot(wind, eye));
+    float gloss = (1. - smoothstep(.15, .65, V.y)) * (1. - .64 * high)
+                * (1. - .32 * shallow) * mix(.62, 1., ao);
+    if (sunset > .001) {
+      vec2 sun = normalize(uSolarDir.xz);
+      float along = smoothstep(.60, .98, dot(eye, sun));
+      float angle = dot(side, sun);
+      float spill = 1. - smoothstep(.01, .54, abs(angle - .35 * slope));
+      float width = .046 + .16 * max(0., V.y) + .046 * (1. - lee);
+      float path = 1. - smoothstep(0., width, abs(angle - slope - ripple * .062));
+      float facet = 1. - smoothstep(.024, .27, abs(R.y - uSolarDir.y));
+      float disc = smoothstep(-.018, .062, uSolarDir.y);
+      vec3 red = vec3(.36, .072, .022) * spill * spill * (.34 + .58 * breakUp);
+      vec3 gold = mix(vec3(.76, .15, .028), vec3(3.35, 1.62, .48), breakUp * disc);
+      color += (red + gold * path * path * (.12 + 1.04 * facet)) * along * gloss * sunset;
+    }
+    if (uStrikePower > .001) {
+      float along = smoothstep(.78, .98, dot(eye, uStrikeDir.xz));
+      float angle = dot(side, uStrikeDir.xz);
+      float bend = .11 * (churn.b - .5) + .054 * ripple;
+      float arc = abs(angle - bend - .64 * slope);
+      float core = 1. - smoothstep(.002, .044 + .074 * max(0., V.y), arc);
+      float halo = 1. - smoothstep(.01, .24, abs(angle - .3 * slope));
+      float lit = 1. - smoothstep(.33, .82, R.y);
+      color += uStrikePower * gloss * along * lit * (
+          vec3(.18, .23, .5) * halo * halo +
+          vec3(3.1, 3.8, 5.) * core * core * (.095 + breakUp));
+    }
+  }
   surf += .46 * crest * smoothstep(.23,.73,streak) * (1. - .68 * sets);
   surf = clamp(surf * smoothstep(-0.12, 0.035, depthW) + shoreLace * 0.48, 0.0, 0.96);
   if (uStepCount > 0) {
@@ -756,6 +802,9 @@ export function createOcean({ size = 560, segments = 280, detailOctaves = 4 }: O
       uSunColor: { value: new THREE.Color('#fff3d8') },
       uHorizonColor: { value: new THREE.Color('#8fb3c9') },
       uSunDir: { value: new THREE.Vector3(0.45, 0.35, 0.3).normalize() },
+      uSolarDir: { value: new THREE.Vector3(0, 1, 0) },
+      uStrikeDir: { value: new THREE.Vector3(0, 0, -1) },
+      uStrikePower: { value: 0 },
       uCameraPos: { value: new THREE.Vector3() },
       uUnderwater: { value: 0 },
       uHalfExtent: { value: size * 0.5 },

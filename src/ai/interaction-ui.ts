@@ -2,10 +2,11 @@ import './interaction-ui.css'
 import type { EndingId, HeldItem, NpcAction, NpcAiDecision, NpcId, PlayerGesture } from './contract.ts'
 import type { NpcBrain } from './npc-brain.ts'
 import type { StoryManager } from './story-state.ts'
+import type { NpcInfo } from '../tribe/types'
 
 type Salvage = Extract<HeldItem, 'spear' | 'salvage_compass' | 'salvage_flare' | 'radio_battery'>
 export type InteractionContext =
-  | { kind: 'npc'; npcId: NpcId; talaPresent?: boolean; trespassing?: boolean; /** Spear up, stalking or charging right now. Only changes the panel's posture. */ hostile?: boolean }
+  | { kind: 'npc'; npcId: NpcId; routine?: NpcInfo['routine']; talaPresent?: boolean; trespassing?: boolean; /** Spear up, stalking or charging right now. Only changes the panel's posture. */ hostile?: boolean }
   | { kind: 'salvage'; item: Salvage }
   | { kind: 'cave' | 'campfire' | 'escape' | 'dropped_bag' | 'totem' }
 
@@ -14,7 +15,7 @@ export type InteractionOptions = {
   brain: NpcBrain
   onGesture?: (gesture: PlayerGesture, npcId: NpcId) => void
   /** Apply the decision to the simulation. Call ui.capture() when a chase catches the player. */
-  onDecision?: (decision: NpcAiDecision) => void
+  onDecision?: (decision: NpcAiDecision, gesture?: PlayerGesture) => void
   onWorldAction?: (context: InteractionContext) => void
   onWashAshore: () => void
   onFreshDrop: () => void
@@ -22,6 +23,12 @@ export type InteractionOptions = {
 
 const names = { kael: 'Kael', tala: 'Tala', oru: 'Oru' }
 const roles = { kael: 'The watcher', tala: 'Reef diver', oru: 'The elder' }
+const routines = {
+  fishing: 'Tala keeps one eye on the float.',
+  gathering: 'Tala searches the wet sand for shellfish.',
+  guard: 'Kael watches the path from under the eaves.',
+  hearth: 'The coals crackle under the thatch.',
+}
 const firstLook = {
   kael: 'The spear stops tapping.', tala: 'A diver tips water out of one ear.',
   oru: 'The elder watches the space between your hands.',
@@ -147,7 +154,22 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
   rail.setAttribute('aria-label', 'Actions')
   const interactHint = make('small', 'ww-interact-key')
   interactHint.append(make('kbd', '', 'E'), ' · interact')
-  dock.append(card, choices, rail, interactHint)
+  // Leave the action in view until the player wants a conversation.
+  let observing = false
+  const watch = make('div', 'ww-watch')
+  const who = make('strong')
+  function engage() {
+    observing = false
+    renderDock()
+  }
+  const wave = button('Wave', () => {
+    observing = false
+    void takeTurn({ gesture: 'wave' }, { ack: 'Wave', el: null })
+  })
+  const meet = button('Interact', engage)
+  meet.append(make('kbd', '', 'E'))
+  watch.append(who, wave, meet)
+  dock.append(card, choices, rail, interactHint, watch)
   root.append(notesToggle, dock)
 
   function panel(label: string, dismissible = true) {
@@ -352,7 +374,7 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
       }, controller.signal)
       if (controller.signal.aborted) return
       lastTurn = decision
-      if (options.onDecision) options.onDecision(decision)
+      if (options.onDecision) options.onDecision(decision, input.gesture)
       else if (decision.action === 'attack_chase') capture()
     } catch {
       if (!controller.signal.aborted) notice = 'The moment passes. Try another gesture.'
@@ -434,6 +456,10 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
     const s = story.getState()
     if (!context) { actions = []; primary = undefined; leave(); return }
     arrive()
+    const quiet = observing && context.kind === 'npc' && !!context.routine && !context.hostile && !pending && !lastTurn
+    dock.classList.toggle('ww-observing', quiet)
+    watch.hidden = !quiet
+    if (quiet && context.kind === 'npc') put(who, names[context.npcId])
     actions = []
     primary = undefined
     const replies: Reply[] = []
@@ -447,7 +473,7 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
       const [feel, label] = readMood(npcId)
       tone = feel
       put(mood, label)
-      line = lastTurn?.caption ?? firstLook[npcId]
+      line = lastTurn?.caption ?? (context.routine ? routines[context.routine] : firstLook[npcId])
       if (lastTurn?.utterance && !line.includes(lastTurn.utterance)) heard = lastTurn.utterance
       if (lastTurn?.translationHint && npcId === 'oru' && speaks) hint = lastTurn.translationHint
       for (const c of lastTurn?.suggestedChoices ?? []) {
@@ -577,8 +603,10 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
       if (next.kind === 'npc' && context.kind === 'npc') {
         if (next.npcId === context.npcId && !!next.talaPresent === !!context.talaPresent && !!next.trespassing === !!context.trespassing) {
           // The spear going up or down changes the panel's posture only: the turn in hand and the words stay.
-          if (!!next.hostile !== !!context.hostile) {
+          if (!!next.hostile !== !!context.hostile || next.routine !== context.routine) {
             context.hostile = !!next.hostile
+            context.routine = next.routine
+            if (context.hostile) observing = false
             renderDock()
           }
           return
@@ -591,6 +619,7 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
     if (speech.open) speech.close()
     // Tala walking up, or a step over the camp line, changes what you can do, not who you are with.
     const sameFace = !!context && !!next && context.kind === 'npc' && next.kind === 'npc' && context.npcId === next.npcId
+    if (!sameFace) observing = next?.kind === 'npc' && !!next.routine && !next.hostile
     context = next ? { ...next } : null
     lastTurn = null
     notice = ''
@@ -636,6 +665,14 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
       (e.target instanceof Element && e.target.closest('input, textarea, select, [contenteditable="true"]'))) return
     const index = /^Digit[1-5]$/.test(e.code) ? Number(e.code.slice(-1)) - 1 : -1
     const action = e.code === 'KeyE' ? primary : actions[index]
+    if (e.code === 'KeyE' && !watch.hidden) {
+      e.preventDefault()
+      e.stopImmediatePropagation()
+      if (document.pointerLockElement) document.exitPointerLock()
+      engage()
+      dock.querySelector<HTMLButtonElement>('button:not(:disabled)')?.focus({ preventScroll: true })
+      return
+    }
     if (e.code === 'KeyE' && document.pointerLockElement) {
       e.preventDefault()
       e.stopImmediatePropagation()

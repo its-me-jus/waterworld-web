@@ -63,7 +63,7 @@ function tala(r: NpcTurnRequest): Beat {
     return { ...beat('curious_tilt', 'watch', 'Tala raises her palms to match. “Good. Show Kael this. Keep all original fingers.”', 2, -1),
       gossip: 'Tala showed Kael how the stranger lowered their hands.' }
   }
-  if (gesture === 'wave') return beat('curious_tilt', 'watch', 'Tala waves with both hands. “Cargo people wave one. Island discount, you get two.”', 1, -1)
+  if (gesture === 'wave') return beat('curious_tilt', 'watch', 'Tala waves back. “You have to keep still. The fish know when you’re watching.”', 1, -1)
   if (r.relationship.trust >= 4 && /elder|oru|leave|escape|translate/i.test(r.say ?? '')) {
     return beat('beckon_follow', 'beckon_to_elder', 'Tala points inland. “Old one know tide. You bring compass. I do mouth work.”')
   }

@@ -32,7 +32,7 @@ export type FoliageRig = {
   /** The key light the leaf backlight reads from. */
   setSun: (dir: THREE.Vector3, color: THREE.Color) => void
   /** Scale the aerial perspective — haze sits low, so it thins as the eye climbs. */
-  setHazeScale: (k: number) => void
+  setHazeScale: (k: number, waterDensity?: number) => void
   /**
    * The forest roof seen from above, for the `underRoof` layers: r is how
    * closed the roof is, g the height of its underside in metres. The blue
@@ -917,6 +917,7 @@ export function createFoliage(haze: THREE.Color, opts: { lowPower?: boolean } = 
   const uSunColor = { value: new THREE.Color(1, 0.95, 0.85) }
   const uHaze = { value: haze }
   const uHazeDensity = { value: 0.0021 }
+  const uHazeMax = { value: 0.88 }
   const uCloudDrift = { value: new THREE.Vector2() }
   const uCloudShadow = { value: 0.45 }
   const uTide = { value: 0 }
@@ -1002,7 +1003,7 @@ export function createFoliage(haze: THREE.Color, opts: { lowPower?: boolean } = 
     mat.onBeforeCompile = (shader) => {
       shader.uniforms.uHaze = uHaze
       shader.uniforms.uHazeDensity = uHazeDensity
-      shader.uniforms.uHazeMax = { value: 0.88 }
+      shader.uniforms.uHazeMax = uHazeMax
 
       shader.vertexShader = `varying vec3 vGroundPos;\n${ground ? 'varying float vGroundUp;\nattribute float aSandW;\nvarying float vSandW;\n' : ''}${stone ? 'varying vec3 vStoneN;\n' : ''}${shader.vertexShader}`
 
@@ -1210,8 +1211,9 @@ export function createFoliage(haze: THREE.Color, opts: { lowPower?: boolean } = 
     return m
   }
 
-  function setHazeScale(k: number) {
-    uHazeDensity.value = 0.0021 * k
+  function setHazeScale(k: number, waterDensity?: number) {
+    uHazeDensity.value = waterDensity ?? 0.0021 * k
+    uHazeMax.value = waterDensity === undefined ? 0.88 : 1
   }
 
   return { update, updateWash: wash.update, setSun, setHazeScale, setCanopy, material, mesh }

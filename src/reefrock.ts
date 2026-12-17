@@ -498,8 +498,13 @@ export function reefRockMaterial(params: THREE.MeshStandardMaterialParameters, d
     if (shore) shader.uniforms.uShoreTide = uShoreTide
     shader.vertexShader = `varying vec3 vReefPos;\nvarying vec3 vReefN;\n${shader.vertexShader}`.replace(
       '#include <project_vertex>',
-      `vReefPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
+      `#ifdef USE_INSTANCING
+      vReefPos = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xyz;
+      vReefN = inverseTransformDirection(transformedNormal, viewMatrix);
+      #else
+      vReefPos = (modelMatrix * vec4(transformed, 1.0)).xyz;
       vReefN = mat3(modelMatrix) * objectNormal;
+      #endif
       #include <project_vertex>`,
     )
     shader.fragmentShader = `uniform sampler2D uReefDetail;

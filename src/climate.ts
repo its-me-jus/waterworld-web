@@ -17,9 +17,10 @@
  * already know how to feel.
  */
 
-import { TIDE_AMP } from './waves'
+import { TIDE_AMP } from './waves.ts'
 
 export type Regime = 'glass' | 'fair' | 'breezy' | 'unsettled' | 'squall' | 'gale'
+export type WeatherChoice = 'auto' | 'clear' | 'storm'
 
 export type Climate = {
   /** 0..1 through the day, midnight at 0 / 1. */
@@ -36,11 +37,11 @@ export type Climate = {
    * catch-pools fill harder once this climbs.
    */
   rain: number
-  /**
-   * Residual flash after a bolt (decays over ~0.4s). Sky reads this to punch
-   * the horizon and key light white for a frame or two.
-   */
+  /** A single fading flash. Zero when flashes are disabled. */
   lightning: number
+  strikeId: number
+  strikeDistance: number
+  strikeYaw: number
   /**
    * One-shot thunder intensity this frame (0 most frames). Audio plays the
    * clap when this is non-zero — delayed from the flash by distance.
@@ -122,8 +123,10 @@ function sunElevation(phase: number) {
 
 export type ClimateOptions = {
   hour?: number
-  /** Pin the storm strength (?storm=1) — skips the spell clock entirely. */
+  /** Optional initial preset. Numeric storm values still work for the shot suite. */
+  weather?: WeatherChoice
   storm?: number
+  flashes?: boolean
   /** Deterministic weather, for the shot suite and the sim. */
   random?: () => number
 }
@@ -131,7 +134,12 @@ export type ClimateOptions = {
 export function createClimate(opts?: ClimateOptions) {
   // Start mid-morning so the first swim has light, then the day turns
   let elapsed = ((opts?.hour ?? 9.5) / 24) * DAY_LENGTH
-  const forcedStorm = opts?.storm
+  const initialStorm = opts?.storm !== undefined && Number.isFinite(opts.storm) ? clamp01(opts.storm) : undefined
+  let choice: WeatherChoice = opts?.weather ?? (initialStorm === undefined ? 'auto' : initialStorm > FOUL ? 'storm' : 'clear')
+  let fixed = opts?.weather ? undefined : initialStorm
+  let flashes = opts?.flashes ?? true
+  let transition = 0
+  let transitionFrom = 0
   const rand = opts?.random ?? Math.random
 
   const pick = (from: Spell[]) => {
@@ -168,7 +176,9 @@ export function createClimate(opts?: ClimateOptions) {
   // Lightning lives on its own clock: storms charge a strike timer, the flash
   // is instant, and thunder follows after a distance delay so close squalls
   // crack sooner than a gale on the horizon.
-  let nextStrikeIn = 10 + rand() * 18
+  let nextStrikeIn = choice === 'storm' ? 3.2 : 4 + rand() * 6
+  let strikeTime = 1
+  let energy = 0
   let thunderLeft = -1
   let thunderPower = 0
 
@@ -180,6 +190,9 @@ export function createClimate(opts?: ClimateOptions) {
     storm: target,
     rain: 0,
     lightning: 0,
+    strikeId: 0,
+    strikeDistance: 800,
+    strikeYaw: 2,
     thunder: 0,
     biolum: 0,
     regime: spell.name,
@@ -216,6 +229,27 @@ export function createClimate(opts?: ClimateOptions) {
     }
   }
 
+  // Manual fronts grow from the current water state, even if the player
+  // changes their mind partway through. Preserve the natural spell beneath.
+  let natural = target
+  function setWeather(next: WeatherChoice, immediate = false) {
+    if (choice === next && fixed === undefined && !immediate) return
+    choice = next
+    fixed = undefined
+    transitionFrom = state.storm
+    transition = immediate ? 0 : 1
+    if (immediate) {
+      // Fast travel also advances the clock. Leave an old strike behind.
+      thunderLeft = -1
+      energy = 0
+      update(0)
+    }
+    if (next === 'storm') nextStrikeIn = Math.max(2.35, thunderLeft + 0.5)
+  }
+  function setFlashes(on: boolean) {
+    flashes = on
+    if (!on) state.lightning = energy = 0
+  }
   function update(dt: number) {
     elapsed += dt
     const phase = (elapsed / DAY_LENGTH) % 1
@@ -237,14 +271,17 @@ export function createClimate(opts?: ClimateOptions) {
     const day = clamp01((elev + 12) / 30)
     state.daylight = day * day * (3 - 2 * day)
 
-    if (forcedStorm !== undefined) {
-      state.storm = clamp01(forcedStorm)
-      state.regime = forcedStorm > 0.9 ? 'gale' : forcedStorm > FOUL ? 'squall' : 'fair'
-    } else {
+    if (choice === 'auto') {
+      state.storm = natural
       advanceWeather(dt)
-      // Night weather hits a touch harder — less sun to burn it off
-      state.storm = clamp01(state.storm * (0.9 + (1 - state.daylight) * 0.18))
+      natural = state.storm
     }
+    const incoming = fixed ?? (choice === 'storm' ? 0.96 : choice === 'clear' ? 0.02
+      : clamp01(natural * (0.9 + (1 - state.daylight) * 0.18)))
+    transition = Math.max(0, transition - dt / 5)
+    state.storm = incoming + (transitionFrom - incoming) * smooth(0, 1, transition)
+    state.regime = choice === 'auto' && !transition ? spell.name :
+      state.storm > 0.9 ? 'gale' : state.storm > 0.55 ? 'squall' : state.storm > FOUL ? 'unsettled' : 'fair'
 
     state.fair = 1 - clamp01((state.storm - 0.15) / 0.7)
     // Jellies only bother glowing once the day has gone
@@ -256,7 +293,7 @@ export function createClimate(opts?: ClimateOptions) {
 
     // —— lightning / thunder ————————————————————————————————
     state.thunder = 0
-    state.lightning = Math.max(0, state.lightning - dt * 2.6)
+    strikeTime += dt
 
     if (thunderLeft >= 0) {
       thunderLeft -= dt
@@ -266,19 +303,23 @@ export function createClimate(opts?: ClimateOptions) {
       }
     }
 
-    if (state.storm > 0.55) {
-      nextStrikeIn -= dt * (0.55 + state.storm * 0.9)
+    if (state.storm > 0.55 && choice !== 'clear' && dt > 0) {
+      nextStrikeIn -= dt
       if (nextStrikeIn <= 0) {
-        const power = 0.4 + state.storm * 0.55 * (0.55 + rand() * 0.45)
-        state.lightning = Math.max(state.lightning, power)
-        // Farther / lighter storms: longer gap between flash and boom
-        thunderLeft = 0.35 + (1 - state.storm) * 2.6 + rand() * 1.4
-        thunderPower = power * (0.5 + 0.5 * state.storm)
-        nextStrikeIn = (5 + rand() * 16) / Math.max(0.4, state.storm)
+        // The front travels off the western shelf. Its position is independent
+        // of where the swimmer looks, with thunder arriving at 343 m/s.
+        state.strikeId++
+        state.strikeYaw = state.strikeId === 1 ? 2.10 : 1.84 + (rand() - 0.5) * 0.91
+        state.strikeDistance = 550 + rand() * 650
+        const power = (0.78 + 0.22 * rand()) * (0.55 + 0.45 * state.storm)
+        energy = flashes ? power : 0
+        strikeTime = 0
+        thunderLeft = state.strikeDistance / 343
+        thunderPower = power * (1.28 - state.strikeDistance / 1850)
+        nextStrikeIn = (6.5 + rand() * 6.5) / state.storm
       }
-    } else {
-      nextStrikeIn = Math.max(nextStrikeIn, 8 + rand() * 14)
     }
+    state.lightning = energy * (1 - smooth(0, 0.55, strikeTime)) * Math.exp(-strikeTime * 2.1)
 
     return state
   }
@@ -292,7 +333,7 @@ export function createClimate(opts?: ClimateOptions) {
     return elapsed
   }
 
-  return { state, update, setElapsed, getElapsed }
+  return { state, update, setElapsed, getElapsed, setWeather, setFlashes, getWeather: () => choice, flashesOn: () => flashes }
 }
 
 export type ClimateClock = ReturnType<typeof createClimate>

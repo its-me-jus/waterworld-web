@@ -1,5 +1,6 @@
 import * as THREE from 'three'
 import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
+import { waterLight } from './caustics'
 
 /**
  * Everything that makes the water below the surface feel inhabited: shafts of
@@ -9,35 +10,6 @@ import { mergeGeometries } from 'three/addons/utils/BufferGeometryUtils.js'
  */
 
 const TAU = Math.PI * 2
-
-const noiseGLSL = /* glsl */ `
-float hash(vec2 p) {
-  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
-}
-
-float noise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = fract(p);
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  float a = hash(i);
-  float b = hash(i + vec2(1.0, 0.0));
-  float c = hash(i + vec2(0.0, 1.0));
-  float d = hash(i + vec2(1.0, 1.0));
-  return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
-}
-
-float fbm(vec2 p, int octaves) {
-  float v = 0.0;
-  float a = 0.5;
-  for (int i = 0; i < 5; i++) {
-    if (i >= octaves) break;
-    v += a * noise(p);
-    p = p * 2.03 + vec2(19.7, 5.1);
-    a *= 0.5;
-  }
-  return v;
-}
-`
 
 /** Keep a value within ±range/2 of a centre by teleporting it a whole range. */
 function wrapAxis(value: number, centre: number, range: number) {
@@ -50,135 +22,130 @@ function wrapAxis(value: number, centre: number, range: number) {
 
 // —— light shafts ————————————————————————————————————————————
 
-const rayVertex = /* glsl */ `
-uniform float uHeight;
-/** Horizontal run per metre of fall, along the refracted sunlight. */
-uniform vec2 uSlant;
-uniform float uEyeY;
-
-varying vec3 vWorld;
-/** 0 at the bottom of the curtain, 1 where it meets the surface. */
-varying float vRise;
-
-void main() {
-  vec4 world = modelMatrix * vec4(position, 1.0);
-  // Leaned along the light, pivoting at eye level so the curtain still rings
-  // the swimmer: shafts climb toward the sun and fall away from it
-  world.xz += uSlant * (uEyeY - world.y);
-  vWorld = world.xyz;
-  vRise = clamp(position.y / uHeight + 0.5, 0.0, 1.0);
-  gl_Position = projectionMatrix * viewMatrix * world;
-}
-`
-
-const rayFragment = /* glsl */ `
-uniform float uTime;
-uniform float uStrength;
-uniform float uScale;
-uniform vec2 uSunXZ;
-uniform vec3 uColor;
-uniform vec3 uCentre;
-
-varying vec3 vWorld;
-varying float vRise;
-
-${noiseGLSL}
-
-void main() {
-  vec2 dir = normalize(vWorld.xz - uCentre.xz + vec2(0.0001));
-
-  // Sampling on the unit circle keeps the shafts seam-free all the way around
-  float broad = fbm(dir * uScale + vec2(uTime * 0.02, uTime * -0.015), 4);
-  float fine = fbm(dir * uScale * 3.1 + vec2(uTime * 0.05, 3.1), 3);
-  float beam = pow(smoothstep(0.34, 0.94, broad), 2.1) * 0.8
-             + pow(smoothstep(0.42, 1.0, fine), 3.0) * 0.45;
-
-  // Brightest where they leave the surface, gone by the time they reach the deep
-  float fall = pow(vRise, 1.25);
-  // ...but the curtain's top edge is a circle round you at the surface, and it
-  // showed as a hard ring looking up — let the light start just under it
-  fall *= 1.0 - smoothstep(0.86, 0.99, vRise);
-
-  // Biased toward the sun's side of the sky
-  float sunFace = max(dot(dir, normalize(uSunXZ + vec2(0.0001))), 0.0);
-  float bias = 0.22 + 0.95 * pow(sunFace, 1.6);
-
-  float alpha = beam * fall * bias * uStrength;
-  gl_FragColor = vec4(uColor * (0.65 + beam * 0.7), alpha);
-
-  #include <tonemapping_fragment>
-  #include <colorspace_fragment>
-}
-`
-
-function createLightShafts(sunDir: THREE.Vector3) {
-  const group = new THREE.Group()
-  const materials: THREE.ShaderMaterial[] = []
-
-  const build = (radius: number, height: number, scale: number, strength: number) => {
-    const geo = new THREE.CylinderGeometry(radius, radius * 1.5, height, 36, 1, true)
-    const mat = new THREE.ShaderMaterial({
-      uniforms: {
-        uTime: { value: 0 },
-        uHeight: { value: height },
-        uStrength: { value: strength },
-        uScale: { value: scale },
-        uSunXZ: { value: new THREE.Vector2(sunDir.x, sunDir.z) },
-        uColor: { value: new THREE.Color('#a8e8ea') },
-        uCentre: { value: new THREE.Vector3() },
-        uSlant: { value: new THREE.Vector2() },
-        uEyeY: { value: 0 },
-      },
-      vertexShader: rayVertex,
-      fragmentShader: rayFragment,
-      transparent: true,
-      depthWrite: false,
-      blending: THREE.AdditiveBlending,
-      side: THREE.BackSide,
-      fog: false,
-    })
-    const mesh = new THREE.Mesh(geo, mat)
-    mesh.frustumCulled = false
-    // The ocean underside is transparent and doesn't write depth, so the shafts
-    // have to be ordered explicitly or they get painted over.
-    mesh.renderOrder = 3
-    mesh.userData.height = height
-    group.add(mesh)
-    materials.push(mat)
-    return mesh
-  }
-
-  // Narrow inner radius so the shafts sweep up across a wide band of the view
-  // instead of hugging the horizon
-  const inner = build(15, 46, 3.4, 0.9)
-  const outer = build(46, 50, 2.2, 0.6)
-
-  const slant = new THREE.Vector2()
-  function update(time: number, camera: THREE.Camera, surfaceY: number, fade: number) {
-    // Snell: the sun's angle off vertical shrinks by 1.33 going into the water
-    const sinAir = Math.min(0.999, Math.hypot(sunDir.x, sunDir.z))
-    const tanWater = Math.tan(Math.asin(sinAir / 1.33))
-    slant.set(-sunDir.x, -sunDir.z)
-    if (slant.lengthSq() > 1e-6) slant.normalize().multiplyScalar(tanWater)
-    for (const mesh of [inner, outer]) {
-      const h = mesh.userData.height as number
-      mesh.position.set(camera.position.x, surfaceY - h * 0.5 + 1.5, camera.position.z)
-    }
-    inner.rotation.y = time * 0.008
-    outer.rotation.y = -time * 0.005
-
-    for (let i = 0; i < materials.length; i++) {
-      const mat = materials[i]
-      mat.uniforms.uTime.value = time
-      mat.uniforms.uCentre.value.copy(camera.position)
-      mat.uniforms.uSunXZ.value.set(sunDir.x, sunDir.z)
-      mat.uniforms.uSlant.value.copy(slant)
-      mat.uniforms.uEyeY.value = camera.position.y
-      mat.uniforms.uStrength.value = (i === 0 ? 1.35 : 0.85) * fade
+/**
+ * A patch of wave crests focuses the sunlight into a family of rays. Give
+ * each one a real position along the seabed, so nearby fish and corals can
+ * pass in and out of the light. All patches form a single transparent mesh.
+ */
+function createLightShafts(sunDir: THREE.Vector3, low: boolean) {
+  const radius = low ? 4 : 5
+  const pitch = low ? 4.3 : 3.9
+  const positions: number[] = [], indices: number[] = []
+  for (let z = -radius; z <= radius; z++) {
+    for (let x = -radius; x <= radius; x++) {
+      const i = positions.length / 3
+      // Grid offset and a corner number. The shader moves the whole grid
+      // in cell-sized steps, replacing patches only beyond the fade radius.
+      for (let c = 0; c < 4; c++) positions.push(x, z, c)
+      indices.push(i, i + 1, i + 2, i + 2, i + 1, i + 3)
     }
   }
+  const geometry = new THREE.BufferGeometry()
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
+  geometry.setIndex(indices)
+  const uniforms = {
+    uTime: { value: 0 },
+    uTide: { value: 0 },
+    uLight: { value: new THREE.Vector3() },
+    uStrength: { value: 0 },
+    uGrid: { value: new THREE.Vector2(pitch, pitch * radius) },
+  }
+  const material = new THREE.ShaderMaterial({
+    uniforms,
+    vertexShader: /* glsl */ `
+      uniform float uTime, uTide;
+      uniform vec3 uLight;
+      uniform vec2 uGrid;
+      varying vec4 vBeam;
+      varying vec3 vOffset;
 
-  return { group, update }
+      vec3 scatter(vec2 p) {
+        vec3 h = fract(vec3(p.xyx) * vec3(.1031, .1030, .0973));
+        h += dot(h, h.yxz + 33.33);
+        return fract((h.xxy + h.yzz) * h.zyx);
+      }
+
+      void main() {
+        float across = mod(position.z, 2.) * 2. - 1.;
+        float end = step(1.5, position.z);
+        // Project the eye back to the waterline so a deep dive doesn't
+        // carry the entire grid away from the swimmer as the sun lowers.
+        vec2 slope = uLight.xz / uLight.y;
+        vec2 above = cameraPosition.xz + slope * (uTide - cameraPosition.y);
+        vec2 cell = floor(above / uGrid.x) + position.xy;
+        vec3 seed = scatter(cell);
+        float phase = 6.283 * seed.z;
+        vec2 centre = (cell + .09 + seed.xy * .82) * uGrid.x;
+        float range = length(above - centre);
+        float visible = 1. - smoothstep(uGrid.y * .53, uGrid.y, range);
+        centre += .34 * vec2(sin(phase + uTime * .39), cos(phase - uTime * .31));
+        vec3 source = vec3(centre.x, uTide, centre.y);
+        vec3 right = cross(source - cameraPosition, uLight);
+        float offset = length(right);
+        visible *= smoothstep(.55, 2.8, offset);
+        if (visible <= .001) {
+          gl_Position = vec4(2., 2., 2., 1.);
+          return;
+        }
+        right /= max(.001, offset);
+
+        float depth = 32. * end;
+        float width = (.36 + 1.9 * seed.x) * (1. + .046 * depth);
+        vec3 world = source - uLight * (depth / uLight.y) + right * (width * across);
+        vOffset = world - cameraPosition;
+        vBeam = vec4(across, depth, phase, visible * (.17 + .83 * seed.y));
+        gl_Position = projectionMatrix * viewMatrix * vec4(world, 1.);
+      }
+    `,
+    fragmentShader: /* glsl */ `
+      uniform float uTime, uStrength;
+      uniform vec3 uLight;
+      varying vec4 vBeam;
+      varying vec3 vOffset;
+      void main() {
+        float x = vBeam.x;
+        float depth = vBeam.y;
+        float phase = vBeam.z;
+        float range = length(vOffset);
+        float toward = max(dot(vOffset, uLight) / max(.01, range), 0.);
+        float lit = .39 + 1.85 * toward * toward;
+        // Feather the source below the moving surface and let the water
+        // absorb the beam. Fade at the eye to avoid a bright flash on crossing.
+        float fall = smoothstep(.0, .8 + .24 * phase, depth) * exp(-.095 * depth)
+                   * (1. - smoothstep(21., 32., depth)) * smoothstep(.36, 2.3, range);
+        float fringe = 1. - smoothstep(.0, 1., abs(x));
+        float swell = sin(.61 * uTime + phase + .12 * depth);
+        float lines = .54 + .25 * sin((6. + 1.4 * phase) * x + phase + swell)
+                          + .15 * sin(24. * x + swell * 2. - phase)
+                          + .06 * sin(45. * x - .73 * uTime + phase);
+        float beam = fringe * (.16 + fringe * lines * lines) * (1. + .23 * swell);
+        vec3 light = mix(vec3(.38,.83,.92), vec3(1.,.99,.76), toward * toward);
+        gl_FragColor = vec4(light, beam * lit * fall * vBeam.w * uStrength);
+        #include <tonemapping_fragment>
+        #include <colorspace_fragment>
+      }
+    `,
+    transparent: true, depthWrite: false, blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide, forceSinglePass: true, fog: false,
+  })
+  const mesh = new THREE.Mesh(geometry, material)
+  mesh.name = 'Refracted sunlight'
+  mesh.frustumCulled = false
+  mesh.userData.noShadow = true
+  mesh.renderOrder = 3
+
+  function update(time: number, camera: THREE.Camera, tide: number, strength: number) {
+    const depth = tide - camera.position.y
+    strength *= THREE.MathUtils.smoothstep(sunDir.y, 0, 0.2)
+      * (1 - THREE.MathUtils.smoothstep(depth, 18, 29))
+    mesh.visible = strength > 0.001
+    if (!mesh.visible) return
+    uniforms.uTime.value = time
+    uniforms.uTide.value = tide
+    uniforms.uStrength.value = 0.47 * strength
+    waterLight(sunDir, uniforms.uLight.value)
+  }
+  return { mesh, update }
 }
 
 // —— suspended particulate & bubbles ————————————————————————
@@ -896,8 +863,7 @@ function createDeepBackdrop() {
         // Down: the abyss
         col = mix(col, uTint * vec3(0.12, 0.17, 0.2), smoothstep(0.0, -0.55, e));
         // Up: brighter toward the surface, a soft glow round the sun's window
-        vec3 sun = normalize(vec3(uSunDir.x / 1.33, max(uSunDir.y, 0.2), uSunDir.z / 1.33));
-        float glow = pow(max(dot(d, sun), 0.0), 6.0) * uDay;
+          float glow = pow(max(dot(d, uSunDir), 0.0), 6.0) * uDay;
         col = mix(col, uTint * 1.55 + vec3(0.02, 0.05, 0.05) * uDay, smoothstep(0.0, 0.7, e));
         col += uTint * glow * 0.9;
         gl_FragColor = vec4(col, 1.0);
@@ -1022,8 +988,8 @@ export function createUnderwaterWorld(scene: THREE.Scene, opts: UnderwaterOption
   const backdrop = createDeepBackdrop()
   group.add(backdrop.mesh)
 
-  const shafts = createLightShafts(opts.sunDir)
-  group.add(shafts.group)
+  const shafts = createLightShafts(opts.sunDir, low)
+  group.add(shafts.mesh)
 
   const snow = createDrift({
     count: low ? 700 : 1600,
@@ -1079,6 +1045,9 @@ export function createUnderwaterWorld(scene: THREE.Scene, opts: UnderwaterOption
     biolum?: number
     /** 0..1 sun — shafts fade at night so the lantern and biolum are honest. */
     daylight?: number
+    /** Mean sea level and overcast. A passing crest should not lift the entire light field. */
+    tide?: number
+    storm?: number
     /** 0..1 how hard the swimmer is working — drives how skittish the fish are. */
     effort?: number
     /** The water colour this frame — the backdrop and fog fade to it. */
@@ -1093,14 +1062,15 @@ export function createUnderwaterWorld(scene: THREE.Scene, opts: UnderwaterOption
     const day = ctx.daylight ?? 1
     backdrop.mesh.position.copy(ctx.camera.position)
     if (ctx.tint) backdrop.material.uniforms.uTint.value.copy(ctx.tint)
-    backdrop.material.uniforms.uSunDir.value.copy(opts.sunDir)
+    waterLight(opts.sunDir, backdrop.material.uniforms.uSunDir.value)
     backdrop.material.uniforms.uDay.value = day
     if (reefSchool) {
       reefSchool.update(ctx.time)
       if (ctx.tint) reefSchool.material.uniforms.uWaterColor.value.copy(ctx.tint)
     }
-    const shaftFade = ctx.underRock ? 0 : fade * (0.12 + day * 0.88)
-    shafts.update(ctx.time, ctx.camera, ctx.surfaceY, shaftFade)
+    const shaftFade = ctx.underRock ? 0 : fade * day * (1 - 0.97 * (ctx.storm ?? 0))
+      * THREE.MathUtils.smoothstep(ctx.submersion, 0.1, 0.92)
+    shafts.update(ctx.time, ctx.camera, ctx.tide ?? ctx.surfaceY, shaftFade)
     snow.update(ctx.time, ctx.camera, ctx.pixelRatio, fade)
     plume.update(ctx.time, ctx.camera, ctx.pixelRatio, fade * 0.85)
     fish.mesh.visible = jellies.mesh.visible = !ctx.underRock

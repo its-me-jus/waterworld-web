@@ -1,6 +1,6 @@
 import type { PerspectiveCamera } from 'three'
 import type { InputState } from './input'
-import { WAVES, sampleOcean } from './waves'
+import { WAVES, oceanState, sampleOcean } from './waves.ts'
 
 const TAU = Math.PI * 2
 const LOOK_SENS_MOUSE = 0.0022
@@ -27,12 +27,27 @@ const STAND_EXIT = 1.25
 const WALK_MAX_SLOPE = 1.15
 /** Metres per full arm/leg swing cycle at a walking pace. */
 const STRIDE = 1.85
+const INPUT_EPSILON = 1e-4
+const CROUCH_TIME = 0.38
+const crouchBlend = (amount: number) => amount * amount * (3 - 2 * amount)
+const CROUCH_DROP = 0.52
+const CROUCH_PACE = 0.58
 
 const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v))
 
 /** Frame-rate independent approach toward a target. */
 const damp = (current: number, target: number, lambda: number, dt: number) =>
   current + (target - current) * (1 - Math.exp(-lambda * dt))
+
+/** Integrate the speed curve over the frame. A released thumb then has the
+ * same stopping distance at 20 fps as it does at 60 fps. */
+function advance(player: PlayerState, target: number, rate: number, dt: number) {
+  const before = player.speed
+  player.speed = damp(before, target, rate, dt)
+  const distance = target * dt + (before - player.speed) / rate
+  if (target === 0 && player.speed < 0.001) player.speed = 0
+  return distance
+}
 
 /** Direction of the dominant swell — the orbital drift pushes along it. */
 const SWELL = (() => {
@@ -68,6 +83,8 @@ export type PlayerState = {
   prevSurfaceY: number
   /** Swimming, or ashore on the two legs the island gives you. */
   mode: 'swim' | 'walk'
+  /** Blend between standing and crouched, independent of gravity. */
+  crouch: number
   /** Smoothed submersion while walking — a storm face over the head knocks you swimming. */
   walkWash: number
   unlocked: boolean
@@ -121,6 +138,7 @@ export function createPlayer(): PlayerState {
     submersion: 0,
     prevSurfaceY: Number.NaN,
     mode: 'swim',
+    crouch: 0,
     walkWash: 0,
     unlocked: false,
     fallFrom: null,
@@ -184,7 +202,7 @@ export function bindKeyboardMouse(
     if (keys.has('KeyD')) s += 1
     if (keys.has('KeyA')) s -= 1
 
-    const stickUsed = Math.hypot(input.moveForward, input.moveStrafe) > 0.08
+    const stickUsed = Math.hypot(input.moveForward, input.moveStrafe) > INPUT_EPSILON
     if (!stickUsed) {
       input.moveForward = f
       input.moveStrafe = s
@@ -196,6 +214,7 @@ export function bindKeyboardMouse(
 
   return {
     mergeKeys,
+    clearKeys,
     dispose() {
       window.removeEventListener('keydown', onKeyDown)
       window.removeEventListener('keyup', onKeyUp)
@@ -273,10 +292,11 @@ export function updatePlayer(
   // The switch runs on depth below *mean* sea level, not the instantaneous
   // surface, with a hysteresis band — a wave rolling up the beach shouldn't
   // flicker the controller twice per swell.
-  const seaDepth = -groundY
+  const seaDepth = oceanState.tide - groundY
   if (player.mode === 'swim') {
     if (seaDepth < STAND_ENTER && depth < 1.05) {
       player.mode = 'walk'
+      player.walkWash = 0
       player.vy = 0
       player.fallFrom = null
     }
@@ -297,6 +317,7 @@ export function updatePlayer(
   let bobY = 0
   let bobSide = 0
   let fallLanded = 0
+  let contactSpeed = 0
 
   if (player.mode === 'walk') {
     // —— on foot ———————————————————————————————————————————
@@ -305,12 +326,16 @@ export function updatePlayer(
     // into it slides along the contour instead of scrabbling up basalt.
     const gat = groundAt as (x: number, z: number) => number
     const eps = 0.9
-    const gx = (gat(player.x + eps, player.z) - gat(player.x - eps, player.z)) / (2 * eps)
-    const gz = (gat(player.x, player.z + eps) - gat(player.x, player.z - eps)) / (2 * eps)
+    // A perch may border open sea, where the ground sampler returns -Infinity.
+    const gradient = (a: number, b: number) => Number.isFinite(a - b) ? (a - b) / (2 * eps) : 0
+    const gx = gradient(gat(player.x + eps, player.z), gat(player.x - eps, player.z))
+    const gz = gradient(gat(player.x, player.z + eps), gat(player.x, player.z - eps))
     const gradMag = Math.hypot(gx, gz)
-    if (gradMag > WALK_MAX_SLOPE && len > 0.02) {
+    let blocked = false
+    if (gradMag > WALK_MAX_SLOPE && planar > INPUT_EPSILON) {
       const uphill = (mx * gx + mz * gz) / gradMag
       if (uphill > 0) {
+        blocked = true
         mx -= (gx / gradMag) * uphill
         mz -= (gz / gradMag) * uphill
       }
@@ -318,34 +343,38 @@ export function updatePlayer(
     const climb = mx * gx + mz * gz
     const slopeFactor = clamp(1 - climb * 0.8, 0.3, 1.15)
 
-    // Walking burns less than swimming; a climb burns more than a stroll.
-    // Spent legs are slower legs, same as spent arms.
-    player.effort = damp(player.effort, Math.min(1, planar * 0.55 * (1 + Math.max(0, climb) * 1.5)), 5, dt)
-    player.moving = damp(player.moving, planar, 4.5, dt)
-
-    const walkMult = (mods?.walkSpeedMult ?? 1) * (mods?.crouched ? 0.58 : 1)
-    player.speed = damp(
-      player.speed,
-      planar * WALK_SPEED * slopeFactor * walkMult,
-      planar > 0.02 ? 9 : 7,
-      dt,
-    )
-    // One swing cycle per stride, driven by ground actually covered
-    player.stroke = (player.stroke + (player.speed / STRIDE) * dt) % 1
-
+    const walkMult = (mods?.walkSpeedMult ?? 1) * (mods?.crouched ? CROUCH_PACE : 1)
     const moveLen = Math.hypot(mx, mz)
-    if (moveLen > 0.02) {
+    const drive = moveLen > INPUT_EPSILON ? moveLen : 0
+    const target = drive * WALK_SPEED * slopeFactor * walkMult
+    // Hit the slope head on and there's no tangent left to walk along.
+    // A previous heading mustn't carry us up the rock or off to one side.
+    if (blocked) player.speed = Math.min(player.speed, target)
+    const distance = advance(player, target, drive ? 11 : 16, dt)
+    if (drive) {
       player.dirX = mx / moveLen
       player.dirZ = mz / moveLen
     }
-    player.x += player.dirX * player.speed * dt
-    player.z += player.dirZ * player.speed * dt
+    const startX = player.x, startZ = player.z
+    player.x += player.dirX * distance
+    player.z += player.dirZ * distance
 
     // Vertical: real gravity when the ground falls away, a stiff spring when
     // it rises — steps over relief without stair-popping or sinking through.
-    const eyeHeight = WALK_EYE - (mods?.crouched ? 0.52 : 0)
-    const floorY = gat(player.x, player.z) + eyeHeight
-    if (player.y > floorY + 0.04) {
+    // Gravity and the island collider both expect a standing body. Move the
+    // eyes down only after resolving it, then restore that offset next frame.
+    const nextGround = gat(player.x, player.z)
+    player.y += CROUCH_DROP * crouchBlend(player.crouch)
+    const floorY = nextGround + WALK_EYE
+    // Follow a continuous downhill grade even on a long frame. A ledge
+    // dropping faster than a walkable slope still starts a real fall.
+    const descent = groundY - nextGround
+    if (player.fallFrom === null && descent > 0 && descent <= distance * WALK_MAX_SLOPE + 0.01) {
+      player.y -= descent
+    }
+    // The tolerance is only for taking off. An ongoing fall can end a
+    // frame inside that 4 cm band and still needs its landing event.
+    if (player.fallFrom !== null || player.y > floorY + 0.04) {
       if (player.fallFrom == null) player.fallFrom = player.y
       player.vy = Math.max(player.vy - 26 * dt, -15)
       player.y += player.vy * dt
@@ -364,6 +393,24 @@ export function updatePlayer(
     }
 
     if (collide) collide(player)
+    player.crouch = clamp(player.crouch + (mods?.crouched ? dt : -dt) / CROUCH_TIME, 0, 1)
+    const low = crouchBlend(player.crouch)
+    player.y -= CROUCH_DROP * low
+
+    // Only real, grounded travel advances the boots. Ignore a collision's
+    // outward shove and keep the tangential part of a slide along a wall.
+    const dx = player.x - startX, dz = player.z - startZ
+    const fraction = distance > 0 && dx * player.dirX + dz * player.dirZ > 0
+      ? Math.min(1, Math.hypot(dx, dz) / distance) : 0
+    if (distance > 0 && fraction < 0.001) player.speed = 0
+    contactSpeed = player.speed * fraction
+    // Bent knees shorten the stride. The boots, prints and sound all use
+    // this same phase, even while the player is lowering into a crouch.
+    const stride = STRIDE * (1 - (1 - CROUCH_PACE) * low)
+    if (player.fallFrom === null) player.stroke = (player.stroke + distance * fraction / stride) % 1
+    const walking = drive * fraction
+    player.effort = damp(player.effort, Math.min(1, walking * 0.55 * (1 + Math.max(0, climb) * 1.5)), 5, dt)
+    player.moving = damp(player.moving, walking, 4.5, dt)
 
     // Level head on land — a hint of lean, and the step bob carries the motion
     const sway = Math.sin(player.stroke * TAU * 2) * 0.014 * player.moving
@@ -374,6 +421,7 @@ export function updatePlayer(
     bobSide = Math.sin(player.stroke * TAU) * 0.03 * player.moving
   } else {
     // —— swimming ————————————————————————————————————————————
+    player.crouch = 0
     const vertical = (input.rise ? 0.75 : 0) + (input.dive ? 0.65 : 0)
 
     player.effort = damp(player.effort, Math.min(1, Math.max(planar, vertical)), 5, dt)
@@ -390,18 +438,20 @@ export function updatePlayer(
     const surge = 1 + (pulse - 1) * player.effort
 
     const maxSpeed = (SURFACE_SPEED + (SUBMERGED_SPEED - SURFACE_SPEED) * wasUnder) * (mods?.swimSpeedMult ?? 1)
-    player.speed = damp(player.speed, planar * maxSpeed * surge, planar > 0.02 ? 3.6 : 1.5, dt)
-
-    if (len > 0.02) {
-      player.dirX = mx / len
-      player.dirZ = mz / len
+    const swimming = planar > INPUT_EPSILON
+    const distance = advance(player, swimming ? planar * maxSpeed * surge : 0, swimming ? 3.6 : 4, dt)
+    contactSpeed = player.speed
+    if (swimming) {
+      // mx/mz were already clamped to unit length for diagonal controls.
+      player.dirX = mx / planar
+      player.dirZ = mz / planar
     }
-    player.x += player.dirX * player.speed * dt
-    player.z += player.dirZ * player.speed * dt
+    player.x += player.dirX * distance
+    player.z += player.dirZ * distance
 
     // Orbital motion: a passing swell carries you forward on the crest and back
     // in the trough. Horizontal velocity tracks surface elevation, not its slope.
-    const orbital = player.prevSurfaceY * 0.45 * (1 - wasUnder)
+    const orbital = (surfaceY - oceanState.tide) * 0.45 * (1 - wasUnder)
     player.x += SWELL.x * orbital * dt
     player.z += SWELL.z * orbital * dt
 
@@ -487,7 +537,7 @@ export function updatePlayer(
     effort: player.effort,
     moving: player.moving,
     stroke: player.stroke,
-    speed: player.speed,
+    speed: contactSpeed,
     surfaceVel,
     walking: player.mode === 'walk',
     groundY,

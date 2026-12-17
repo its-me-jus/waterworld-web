@@ -17,6 +17,7 @@ import { addRidge } from './ridge'
 import { addPalms } from './palms'
 import { createLittoral } from './littoral'
 import { createLagoonLife } from './lagoon'
+import { createReefGardens, reefEntry } from './reef-garden'
 import { createOcean } from './ocean'
 import { createParachute } from './parachute'
 import { applyTouchLook, bindKeyboardMouse, createPlayer, updatePlayer, type PlayerFrame } from './player'
@@ -34,6 +35,9 @@ import { createSwimmer } from './swimmer'
 import { createTidalCaves } from './tidal-caves'
 import { createUnderwaterWorld } from './underwater'
 import { createLowClouds } from './lowclouds'
+import { createLightning } from './lightning'
+import { createSquall } from './squall'
+import { createRain } from './rain'
 import { applyStormToWaves, oceanState, sampleOcean, setShelter, shelterAt } from './waves'
 import { createWreck } from './wreck'
 import { createWorldControls, readDestination, type Destination } from './world-controls'
@@ -41,6 +45,9 @@ import { createHeistIntro, createIslandSmoke } from './story/heist-intro'
 import { createFlyby } from './story/floatplane'
 import { createHeistProps } from './story/cash-bag'
 import { createTribeSim } from './tribe/tribe-sim'
+import { createShelter } from './tribe/shelter'
+import { spokenLine } from './tribe/expression'
+import { createIslanders } from './tribe/islanders'
 import { createIslandSound } from './tribe/tribe-sound'
 import { getTribePlaces } from './tribe/places'
 import type { TribePlayerState } from './tribe/types'
@@ -145,6 +152,10 @@ const skyRig = createSky(scene, 30, 38, {
   shadowExtent: lowPower ? 52 : 80,
 })
 scene.background = skyRig.horizonColor.clone()
+const squall = createSquall(scene, lowPower)
+const lightning = createLightning(scene, lowPower)
+const rain = createRain(scene, lowPower)
+const strikeDir = new THREE.Vector3()
 
 const OCEAN_SIZE = lowPower ? 900 : 1400
 const OCEAN_SEGMENTS = lowPower ? 150 : 300
@@ -186,6 +197,7 @@ const island = createIsland(scene, {
 const sceneryReady = Promise.all([addRidge(island, lowPower), addPalms(island, lowPower)])
 
 const footprints = createFootprints(scene, island.sandHeightAt, lowPower)
+const gardens = createReefGardens(scene, island.meshHeightAt, lowPower)
 const wading = createWading(scene, oceanMat, island.sandHeightAt, lowPower)
 
 // The second wreck: a coaster stranded on the barrier reef beside the landing pass
@@ -237,6 +249,7 @@ const collide = (p: { x: number; y: number; z: number }) => {
   wreck.resolve(p)
   reefWreck.resolve(p)
   island.resolve(p)
+  gardens.resolve(p)
   tidalCaves.resolve(p)
 }
 
@@ -256,14 +269,27 @@ let prevSurfaceForAudio = Number.NaN
 // both handy when tuning the underwater look, the wreck, or the island.
 // ?hour=18 starts at dusk, ?storm=1 locks a full squall, ?calm=1 a glass-off.
 const params = new URLSearchParams(location.search)
+const cast = params.get('cast')
+if (cast !== null) {
+  params.set('place', 'beach')
+  params.set('chute', '0')
+  if (!params.has('hour')) params.set('hour', '16.5')
+  if (!params.has('storm')) params.set('storm', '0')
+}
 const startingPlace = readDestination(params.get('place'))
 const num = (key: string, fallback: number) =>
   params.has(key) ? Number(params.get(key)) : fallback
 const flyLift = import.meta.env.DEV ? num('fly', 0) : 0
 
+const weatherPreset = params.get('weather')
 const climate = createClimate({
-  hour: num('hour', 8.65),
+  hour: num('hour', startingPlace === 'sunset' ? 17.95 : 8.65),
+  weather: weatherPreset === 'storm' || weatherPreset === 'clear' ? weatherPreset : undefined,
+  flashes: !reducedMotion && params.get('flashes') !== '0',
   storm: params.has('storm') ? Number(params.get('storm')) : undefined,
+})
+motionPreference.addEventListener('change', e => {
+  if (e.matches) climate.setFlashes(false)
 })
 
 // The sea's slow breathing — seasons, glass-offs, and the set that carries you.
@@ -288,8 +314,8 @@ if (params.has('calm')) sea.pinCalm()
 //   __film.ground(x, z)                  ground height there, for shots on land
 // The sea, fish and weather keep moving while the camera is held.
 const film = {
-  on: params.has('film'),
-  frozen: false,
+  on: params.has('film') || cast !== null,
+  frozen: cast !== null,
   pose: null as null | { x: number; y: number; z: number; yaw: number; pitch: number },
   frames: 0,
   /** Re-capture the sky reflection on the next frame (the camera jumped). */
@@ -363,7 +389,7 @@ function withProbeScene(draw: () => void, skyOnly = false) {
   // only two shaders to wait for
   const putAway = skyOnly
     ? scene.children.filter((c) => {
-        if (!c.visible || c === skyRig.sky || c === skyRig.clouds) return false
+        if (!c.visible || c === skyRig.sky || c === skyRig.clouds || c === squall.mesh) return false
         // Anything carrying a light stays (hiding a light rebuilds every shader)
         let lit = false
         c.traverse((o) => { if ((o as THREE.Light).isLight) lit = true })
@@ -429,6 +455,8 @@ function captureEnvFace(face: number) {
 }
 /** The face the probe draws next; 6 when it is between refreshes. */
 let envFace = 6
+let reflectedStorm = 0
+let reflectedElevation = 0
 
 const player = createPlayer()
 const floorBelowPlayer = (x: number, z: number) => groundAt(x, z, player.y + 0.10)
@@ -483,7 +511,7 @@ function spawn() {
 spawn()
 
 const input = createInputState()
-const touch = createTouchControls(app)
+const touch = createTouchControls(app, toggleStance)
 // Sticks and swim buttons are for fingers; a keyboard and mouse don't need them
 touch.setVisible(mobile)
 
@@ -503,7 +531,7 @@ skipChute.hidden = !wantChute
 app.appendChild(skipChute)
 
 /** Where you stand when the drop is skipped: the first dry sand seaward along the cove's axis. */
-function landOnBeach() {
+function landOnBeach(sunset = false) {
   let x = coveBeach.x
   let z = coveBeach.z
   for (let d = -30; d < 90; d += 1) {
@@ -518,6 +546,7 @@ function landOnBeach() {
   player.vy = 0
   player.speed = 0
   player.fallFrom = null
+  player.crouch = 0
   player.roll = 0
   // Keep the wreck to the left of centre with the leaning palms framing
   // it on the right. A portrait phone sees a narrower slice of the cove.
@@ -526,7 +555,10 @@ function landOnBeach() {
   player.yaw = toWreck - 0.13 - portrait * 0.13
   player.pitch = 0.026 + portrait * 0.08
   saidShore = true
-  hud.whisper('A ship lies broken on the reef.', true)
+  if (sunset) {
+    player.yaw = 1.81 + portrait * 0.13
+    player.pitch = 0.11 + portrait * 0.04
+  } else hud.whisper('A ship lies broken on the reef.', true)
 }
 function cutAwayToBeach() {
   if (!chute.active) return
@@ -571,6 +603,7 @@ function landfall(onPerch: boolean) {
 const beach = island.shore.length > 0 ? island.shore[0] : island.centre
 const lagoon = createLagoonLife(scene, {
   beach, wreck: reefWreck.group.position, heightAt: island.heightAt, lowPower,
+  gardens: gardens.schools, reefTop: gardens.top,
 })
 const littoral = createLittoral(scene, {
   hud,
@@ -595,6 +628,7 @@ glowProbeHide = islandLife.glowGroup
 
 // Dolphins, turtles and rays — larger life to stop and watch
 const creatures = createCreatures(scene, {
+  reef: { home: gardens.schools[0], top: gardens.top },
   onSurfaceDisturb: islandLife.disturbWater,
   wreckCentre: wreck.group.position,
   wreckResolve: wreck.resolve,
@@ -623,7 +657,7 @@ const pelagic = createPelagicLife(scene, {
 })
 
 const desktop = bindKeyboardMouse(renderer.domElement, player, {
-  enablePointerLock: () => !mobile,
+  enablePointerLock: () => !mobile && cast === null,
   onLockChange: (locked) => {
     document.body.classList.toggle('playing', locked)
     if (!locked) arrival.show(8)
@@ -676,13 +710,17 @@ story.subscribe((s) => {
 })
 
 let playerCrouched = false
+function toggleStance() {
+  if (chute.active || player.mode !== 'walk' || document.querySelector('dialog[open]')) return
+  playerCrouched = !playerCrouched
+  touch.setMode('walk', playerCrouched)
+  arrival.dismiss()
+}
 window.addEventListener('keydown', (e) => {
   if (e.code !== 'KeyC' || e.repeat || e.ctrlKey || e.metaKey || e.altKey) return
-  if (document.querySelector('dialog[open]')) return
   const target = e.target as HTMLElement | null
   if (target?.closest?.('input, textarea, select, [contenteditable="true"]')) return
-  if (chute.active || player.mode !== 'walk') return
-  playerCrouched = !playerCrouched
+  toggleStance()
 })
 
 let interactionUI: ReturnType<typeof createInteractionUI> | null = null
@@ -701,7 +739,13 @@ const tribe = createTribeSim(scene, {
   onProximityEnter: () => {},
   // A look, a warning, a laugh: the islanders' few wordless sounds (islandSound exists by the first frame)
   onCue: (id, cue) => islandSound.cue(id, cue),
+  onWork: (id, cue) => islandSound.work(id, cue),
+  waterAt: (x, z, t) => sampleOcean(x, z, t).y,
+  voiceLevel: (id): number => islandSound.voiceLevel(id),
 })
+
+const hearthRoof = createShelter(scene, places.campFire, tribe.layout.approachX, tribe.layout.approachZ, island.meshHeightAt, lowPower)
+rain.setHearth(places.campFire)
 
 // The camp fire, the islanders' feet and their voices, on the sea's own context and ambient bus.
 // ?voices=0 drops the voices (and the spear knocks) to compare; ?tribesound=0 drops all of it.
@@ -731,6 +775,7 @@ timer.connect(document)
 let bubbleTimer = 0
 let envTimer = 0
 function travelTo(place: Destination) {
+  touch.reset()
   heistIntro.skip()
   chute.cut()
   playerCrouched = false
@@ -738,8 +783,36 @@ function travelTo(place: Destination) {
   prevSurfaceForAudio = Number.NaN
   heave = 0
   envTimer = 0
-  if (place === 'beach') {
-    landOnBeach()
+  if (place === 'fishing' || place === 'gathering' || place === 'shelter') {
+    interactionUI?.setContext(null)
+    const camp = place === 'shelter'
+    const fish = place === 'fishing'
+    const hour = camp ? 18.6 : fish ? 15.55 : 17.1
+    climate.setElapsed((Math.floor(climate.getElapsed() / DAY_LENGTH) + hour / 24) * DAY_LENGTH)
+    climate.setWeather(camp ? 'storm' : 'clear', true)
+    tribe.startVisit(place)
+    const { cavesEdge, gathering, approachX, approachZ, castYaw } = tribe.layout
+    const point = camp ? places.campFire : fish ? cavesEdge : gathering
+    const dx = camp ? approachX : fish ? -Math.sin(castYaw) : outward.x
+    const dz = camp ? approachZ : fish ? -Math.cos(castYaw) : outward.y
+    const narrow = window.innerWidth < window.innerHeight
+    // Keep the leaning palm off Tala's face and leave room for the reply
+    // above her when she stands up from the shell bed.
+    const along = camp ? (narrow ? 5.85 : 4.9) : fish ? -.5 : .57
+    const across = camp ? -.36 : (fish ? 3.1 : 2.64) + (narrow ? .55 : 0)
+    player.x = point.x + dx * along + dz * across
+    player.z = point.z + dz * along - dx * across
+    player.y = groundAt(player.x, player.z) + 1.62
+    player.mode = 'walk'
+    const ax = point.x + dx * (fish ? .94 : 0) - player.x
+    const az = point.z + dz * (fish ? .94 : 0) - player.z
+    player.yaw = Math.atan2(-ax, -az)
+    player.pitch = Math.atan2(groundAt(point.x, point.z) + (camp ? 1.18 : fish ? 1.1 : 1.15) - player.y, Math.hypot(ax, az))
+    saidShore = true
+    return
+  }
+  if (place === 'beach' || place === 'sunset') {
+    landOnBeach(place === 'sunset')
     return
   }
   if (place === 'camp') {
@@ -774,12 +847,16 @@ function travelTo(place: Destination) {
       ? { x: 856, z: -607, yaw: 0.09, pitch: 0.14 }
       : { x: 860, z: -599, yaw: -0.30, pitch: 0.09 },
     lagoon: { x: 804, z: -437, yaw: -0.63, pitch: -0.16 },
+    reef: reefEntry,
     wreck: { x: wreck.group.position.x + 14, z: wreck.group.position.z + 16, yaw: 0.72, pitch: -0.3 },
     caves: tidalCaves.entrance,
   }
   Object.assign(player, spots[place])
   const seaY = sampleOcean(player.x, player.z, timer.getElapsed()).y
-  if (place === 'forest') {
+  if (place === 'reef') {
+    player.mode = 'swim'
+    player.y = Math.max(groundAt(player.x, player.z) + 1.62, -2.5)
+  } else if (place === 'forest') {
     player.mode = 'walk'
     player.y = groundAt(player.x, player.z) + 1.62
   } else {
@@ -813,8 +890,8 @@ interactionUI = film.on ? null : createInteractionUI(app, {
       heistProps.bag.drop(dropOrigin)
     }
   },
-  onDecision(decision) {
-    tribe.applyAiDecision(decision.npcId, decision.action, decision.pose)
+  onDecision(decision, gesture) {
+    tribe.applyAiDecision(decision.npcId, decision.action, decision.pose, spokenLine(decision.caption, decision.utterance), gesture)
     if (decision.action === 'scoff_at_cash') {
       const npc = tribe.npcs.find((n) => n.id === decision.npcId)
       if (npc) {
@@ -868,7 +945,12 @@ const trackingCamera = new THREE.PerspectiveCamera(41, camera.aspect, 0.05, came
 trackingCamera.layers.enable(DETAIL_LAYER)
 const cameraTarget = new THREE.Vector3()
 const worldControls = film.on ? null : createWorldControls(app, {
-  setTracking: on => { tracking = on },
+  touch,
+  climate,
+  setTracking: on => {
+    tracking = on
+    arrival.dismiss()
+  },
   getMinutes: () => Math.floor(climate.state.dayPhase * 1440),
   setMinutes: (minutes) => {
     const day = Math.floor(climate.getElapsed() / DAY_LENGTH)
@@ -878,6 +960,20 @@ const worldControls = film.on ? null : createWorldControls(app, {
   travelTo,
 })
 if (startingPlace && !wantChute) travelTo(startingPlace)
+function portraitStage() {
+  // Clear of the driftwood near the landing point, with the wreck over the shoulder.
+  const x = player.x + outward.y * 5.8
+  const z = player.z - outward.x * 5.8
+  island.terrain.updateWorldMatrix(true, false)
+  const sand = new THREE.Raycaster(new THREE.Vector3(x, 8, z), new THREE.Vector3(0, -1, 0))
+    .intersectObject(island.terrain, false)[0]
+  const normal = sand?.face?.normal ?? new THREE.Vector3(0, 1, 0)
+  return { x, z, yaw: Math.atan2(x - skipLookAt.x, z - skipLookAt.z),
+    ground: sand?.point.y ?? island.heightAt(x, z), normal }
+}
+const portraits = cast === null ? null : createIslanders(app, scene, tribe.npcs,
+  portraitStage(), cast, islandSound, () => void oceanAudio.unlock())
+if (portraits) film.pose = portraits.shot
 
 // Dev-only handle, for poking at state from the console or a headless run
 if (import.meta.env.DEV) {
@@ -900,6 +996,7 @@ if (import.meta.env.DEV) {
       pelagic,
       islandLife,
       lagoon,
+      gardens,
       tidalCaves,
       sky: skyRig,
       underwater: underwaterWorld,
@@ -924,6 +1021,7 @@ if (import.meta.env.DEV) {
   })
 }
 const idleInput = createInputState()
+let inDialog = false
 const SEA_FAR_TINT = new THREE.Color(0.55, 0.68, 0.8)
 const seaFarHigh = new THREE.Color()
 
@@ -945,7 +1043,7 @@ let approachFov = 46
 function setLens() {
   const glide = chute.active && !film.pose && !reducedMotion
     ? THREE.MathUtils.smoothstep(player.y, 86, 265) : 0
-  const lens = THREE.MathUtils.lerp(walkingFov, approachFov, glide)
+  const lens = portraits ? 30 : THREE.MathUtils.lerp(walkingFov, approachFov, glide)
   if (Math.abs(camera.fov - lens) > 0.0001) {
     camera.fov = lens
     camera.updateProjectionMatrix()
@@ -1040,6 +1138,7 @@ caustics.apply(wreck.group)
 caustics.apply(reefWreck.group)
 caustics.apply(tidalCaves.mesh)
 caustics.apply(island.terrain)
+caustics.apply(gardens.group)
 caustics.apply(creatures.group)
 caustics.apply(pelagic.group)
 
@@ -1060,6 +1159,7 @@ const duskGain = new THREE.Color(1, 0.86, 0.7)
 const stormGain = new THREE.Color(0.86, 0.9, 0.95)
 const underHemiSky = new THREE.Color('#6fc6d8')
 const underHemiNight = new THREE.Color('#1a3a48')
+const reefMoon = new THREE.Color('#469cce')
 
 /** The moment the feet arrive. The controller takes over from the next frame. */
 function touchdown(td: { kind: 'land' | 'sea'; sink: number }) {
@@ -1106,7 +1206,14 @@ function frame() {
 
   touch.apply(input)
   desktop.mergeKeys(input)
-  if (worldControls?.open || document.querySelector('dialog[open]')) Object.assign(input, idleInput)
+  if (portraits || worldControls?.open || document.querySelector('dialog[open]')) {
+    if (!inDialog) {
+      touch.reset()
+      desktop.clearKeys()
+    }
+    Object.assign(input, idleInput)
+    inDialog = true
+  } else inDialog = false
   // Any keyboard use unlocks the audio context (WASD before click)
   if (
     input.moveForward ||
@@ -1142,10 +1249,14 @@ function frame() {
   }
   const flight = chute.update(dt, t, player, camera, input, groundAt)
   if (flight?.touchdown) touchdown(flight.touchdown)
+  // A gentle kick lets the diver stop beside a colony without floating back
+  // up. Surface strokes keep their usual pace all the way across the lagoon.
+  const reefDive = gardens.proximity(player.x, player.z)
   const view: PlayerFrame = flight ? flight.frame : updatePlayer(
     player, camera, input, dt, t, collide, floorBelowPlayer, drift,
-    tidalCaves.inGallery(player.x, player.y, player.z),
-    { ...bagMods, crouched: playerCrouched },
+    reefDive > 0.95 || tidalCaves.inGallery(player.x, player.y, player.z),
+    { ...bagMods, crouched: playerCrouched,
+      swimSpeedMult: (bagMods.swimSpeedMult ?? 1) * (1 - 0.46 * reefDive * player.submersion) },
   )
   // Retain the physical sea but honour a request for a steady head and horizon.
   if (reducedMotion && !film.pose) {
@@ -1162,6 +1273,7 @@ function frame() {
   // ?fly=120 lifts the eye that many metres above the swimmer — a drone view
   // for judging the island's shape. Dev only; the swimmer stays below.
   if (flyLift) camera.position.y += flyLift
+  portraits?.update(dt, t, camera.aspect)
   if (film.pose) {
     // The swimmer goes where the camera is, so the sea, the island's detail
     // and the sound all centre on the shot
@@ -1188,13 +1300,18 @@ function frame() {
   const chamber = tidalCaves.chamberPresence(camera.position)
   if (depth > 1) diveControls = true
   else if (depth < 0.25) diveControls = false
-  const travelMode = chute.active ? 'glide' : diveControls ? 'swim' : view.walking ? 'walk' : 'swim'
-  touch.setMode(travelMode)
+  // A wave over a crouched head mustn't take away the Stand button.
+  const travelMode = chute.active ? 'glide' : view.walking ? 'walk' : 'swim'
+  if (!view.walking) playerCrouched = false
+  touch.setMode(travelMode, playerCrouched)
   heistIntro.update(dt)
-  if (!heistIntro.playing) arrival.update(dt, travelMode === 'swim' && diveControls ? 'dive' : travelMode)
+  if (!heistIntro.playing) {
+    const moving = Math.abs(input.moveForward) + Math.abs(input.moveStrafe) > 0.1 || input.rise || input.dive
+    arrival.update(dt, travelMode === 'swim' && diveControls ? 'dive' : travelMode, moving)
+  }
   if (!firstDive && depth > 1.5 && !film.on) {
     firstDive = true
-    hud.whisper('The swell goes quiet above you.')
+    hud.whisper(reefDive > 0.95 ? 'Swim slowly. The shoal will part.' : 'The swell goes quiet above you.')
   }
 
   // Ashore and on dry ground — wading the shallows still counts as in the sea
@@ -1256,13 +1373,15 @@ function frame() {
     chamber,
     lightning: weather.lightning,
     thunder: weather.thunder,
+    thunderPan: weather.thunder ? Math.sin(camera.rotation.y - weather.strikeYaw) : 0,
+    thunderDistance: weather.strikeDistance,
     daylight: weather.daylight,
   })
   // Pointer-lock / first click also unlocks audio in case the global listeners missed it
   if (document.pointerLockElement) void oceanAudio.unlock()
 
   const showDiver = tracking && !chute.active
-  swimmer.update(dt, t, view, player.pitch + player.viewPitch, player.roll, showDiver)
+  swimmer.update(dt, t, view, player.pitch + player.viewPitch, player.roll, showDiver, player.crouch)
   if (film.on) swimmer.setHidden(true)
 
   skyRig.update(t, weather)
@@ -1346,6 +1465,7 @@ function frame() {
   // path of glitter across the water
   const moonlit = weather.sunElevation < -3
   oceanMat.uniforms.uSunDir.value.copy(moonlit ? skyRig.moonDir : skyRig.sunDir)
+  oceanMat.uniforms.uSolarDir.value.copy(skyRig.sunDir)
   oceanMat.uniforms.uHorizonColor.value.copy(skyRig.horizonColor)
   oceanMat.uniforms.uUnderwater.value = underwater ? 1 : 0
   // From the air the sea writes depth, so a near crest hides the trough behind
@@ -1382,6 +1502,8 @@ function frame() {
   )
   underFog.density =
     0.012 + murk * 0.024 + abyssMurk * lookDown * 0.018 + (1 - weather.daylight) * 0.01
+  // Suspended plankton softens the far bank while leaving the near coral clear.
+  if (underwater) underFog.density += reefDive * 0.048
   waterTint.copy(shallowTint).lerp(deepTint, murk)
   waterTint.lerp(nightWater, (1 - weather.daylight) * 0.55)
   // Fog has to track the tint or distant geometry fades to the wrong colour and
@@ -1399,7 +1521,9 @@ function frame() {
   // with the sky. Keep a veil in front of the peak, clear the near shore.
   const dryAir = THREE.MathUtils.smoothstep(eyeHeight, 12, 185) * (1 - weather.storm * 0.49)
   airFog.density *= 1 - 0.865 * dryAir
-  island.setHaze(skyRig.horizonColor, 1 - 0.798 * dryAir)
+  // The island uses a custom atmosphere even on the submerged sand.
+  if (underwater) island.setHaze(waterTint, 1, underFog.density)
+  else island.setHaze(skyRig.horizonColor, 1 - 0.798 * dryAir)
   // Matches the ocean's own far colour at this height (ocean.ts)
   skyRig.seaFar
     .copy(skyRig.horizonColor)
@@ -1462,6 +1586,10 @@ function frame() {
     skyRig.hemi.color.copy(underHemiSky).lerp(underHemiNight, 1 - weather.daylight)
     skyRig.hemi.groundColor.copy(waterTint).multiplyScalar(2.4)
     skyRig.hemi.intensity = (1.35 - murk * 0.45) * (0.45 + weather.daylight * 0.55)
+    // Cool fill on the shallow shelf keeps the rock under a luminous colony legible.
+    const moonlit = weather.biolum * reefDive
+    skyRig.hemi.color.lerp(reefMoon, moonlit)
+    skyRig.hemi.intensity += 1.78 * moonlit
     skyRig.sunLight.intensity *= 0.45 + weather.daylight * 0.25
   } else {
     skyRig.hemi.color.copy(skyRig.dayHemiSky)
@@ -1476,8 +1604,8 @@ function frame() {
   // Head-height swell dips the eye under for a frame at a time; showing the
   // readout on every dip flashed an empty box at the top of the screen. It
   // waits until you are properly down, and keeps its number while it fades.
-  if (depth > 0.5) showDepth = true
-  else if (depth < 0.25) showDepth = false
+  if (view.walking || depth < 0.25) showDepth = false
+  else if (depth > 0.5) showDepth = true
   if (showDepth) depthReadout.textContent = `${depth.toFixed(1)} m`
   depthReadout.style.opacity = showDepth ? '1' : '0'
   // Under the canopy the same box reads height instead
@@ -1492,7 +1620,7 @@ function frame() {
   tidalCaves.update(camera, skyRig.sunDir, sunOnWater, oceanState.tide, t, weather.biolum, underwater, oceanAudio.playCaveDrop)
   caustics.update(
     t,
-    sunOnWater * (underwater ? 13 : 6),
+    sunOnWater * (1 - weather.storm * 0.85) * (underwater ? 13 : 6),
     oceanState.tide,
     skyRig.sunDir,
     !underwater,
@@ -1502,6 +1630,8 @@ function frame() {
     time: t,
     camera,
     surfaceY,
+    tide: oceanState.tide,
+    storm: weather.storm,
     submersion: view.submersion,
     underwater,
     underRock: underwater && tidalCaves.floorAt(camera.position.x, camera.position.z) > camera.position.y + 0.45,
@@ -1521,6 +1651,7 @@ function frame() {
   island.update(camera, underwater, t)
   shore.update(t, camera, underwater, weather.daylight)
   lagoon.update(dt, t, camera, weather.daylight)
+  gardens.update(dt, t, camera, weather.biolum, underwater, spritePixelRatio())
   littoral.update(dt, player, { biolum: weather.biolum })
   underwaterWorld.fish.setAttractors(littoral.fishAttractors())
   creatures.update(dt, t, camera, {
@@ -1552,7 +1683,7 @@ function frame() {
     story.discover('seenSmoke')
   }
   campSmoke.update(dt, t, weather)
-  heistProps.update(dt, t, weather, camera.position)
+  hearthRoof.update(camera.position)
   const currentStory = story.getState()
   tribePlayer.x = player.x
   tribePlayer.y = player.y
@@ -1561,8 +1692,10 @@ function frame() {
   tribePlayer.speed = view.speed
   tribePlayer.crouched = playerCrouched
   tribePlayer.mode = chute.active ? 'glide' : view.walking ? 'walk' : 'swim'
-  tribe.update(dt, t, tribePlayer, weather, currentStory.heldItem, currentStory.bagState === 'carried', camera)
+  if (!portraits) tribe.update(dt, t, tribePlayer, weather, currentStory.heldItem, currentStory.bagState === 'carried', camera)
+  heistProps.update(dt, t, weather, camera.position, tribe.stoke)
   islandSound.update(dt, camera, view.submersion, weather.rain, oceanState.tide)
+  portraits?.afterAudio()
   const vinceLine = earpiece.update(view.walking ? view.groundY : 0, currentStory, onLand && !chute.active)
   if (vinceLine) hud.whisper(vinceLine)
 
@@ -1583,6 +1716,7 @@ function frame() {
         return {
           kind: 'npc',
           npcId: nearest.id,
+          routine: nearest.routine,
           talaPresent,
           trespassing: places.inSacredZone(player.x, player.z),
           hostile: kaelHostile,
@@ -1643,14 +1777,20 @@ function frame() {
     bubblesLayer.replaceChildren()
   }
 
-  // Refresh reflections as the sky and clouds move — storms need it more often
+  // Keep lightning out of the slow reflection probe. Its fast reflection
+  // comes from the ocean shader. The rolling cloud bank belongs in both.
+  squall.update(camera, t, weather.storm, weather.daylight, skyRig.sunDir, !underwater)
   envTimer -= dt
+  const changing = Math.abs(weather.storm - reflectedStorm) > 0.19 ||
+    Math.abs(weather.sunElevation - reflectedElevation) > 3
   const envEvery = lowPower ? 10 : weather.storm > 0.2 || weather.daylight < 0.35 ? 2 : 4
   if (film.freshEnv) {
     // A film camera has jumped: the shot needs the whole sky from the new spot now
     film.freshEnv = false
     if (!underwater) {
       captureEnv()
+      reflectedStorm = weather.storm
+      reflectedElevation = weather.sunElevation
       envFace = 6
       envTimer = envEvery
     }
@@ -1662,7 +1802,9 @@ function frame() {
     }
   } else if (envFace < 6) {
     captureEnvFace(envFace++)
-  } else if (envTimer <= 0) {
+  } else if ((envTimer <= 0 || changing) && weather.lightning < 0.03) {
+    reflectedStorm = weather.storm
+    reflectedElevation = weather.sunElevation
     envFace = 0
     envTimer = envEvery
   }
@@ -1727,6 +1869,14 @@ function frame() {
     post.sun.strength = underwater ? 0 : ahead * onScreen * sunUp * (1 - weather.storm * 0.85) * (1 - chamber)
   }
 
+  const strikePower = underwater ? 0 : weather.lightning
+  strikeDir.set(-Math.sin(weather.strikeYaw), 0, -Math.cos(weather.strikeYaw))
+  if (renderCamera !== camera) squall.mesh.position.copy(renderCamera.position)
+  const rainfall = underwater || portraits || reducedMotion ? 0 : weather.rain * (1 - chamber)
+  rain.update(t, rainfall, weather.daylight, strikePower, window.innerHeight * spritePixelRatio())
+  lightning.update(renderCamera, weather.strikeId, strikeDir, weather.strikeDistance, strikePower)
+  oceanMat.uniforms.uStrikeDir.value.copy(strikeDir)
+  oceanMat.uniforms.uStrikePower.value = strikePower
   post.render(scene, renderCamera)
   film.frames++
   requestAnimationFrame(frame)
@@ -1741,6 +1891,9 @@ function frame() {
   sea.update(0, climate.getElapsed())
   oceanState.tide = weather.tide
   skyRig.update(0, weather)
+  squall.update(camera, 0, weather.storm, weather.daylight, skyRig.sunDir, true)
+  reflectedStorm = weather.storm
+  reflectedElevation = weather.sunElevation
   skyRig.focusShadow(player.x, 0, player.z)
   island.setHaze(skyRig.horizonColor)
   scene.background.copy(skyRig.horizonColor)

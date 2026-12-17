@@ -1,6 +1,7 @@
 import * as THREE from 'three'
 import { buildIslander, type IslanderMotion, type IslanderRig } from './npc-mesh'
 import { getTribePlaces, type TribePlaces } from './places'
+import { createContacts } from './contact'
 import type {
   HeldItem,
   IslandLike,
@@ -515,7 +516,7 @@ type Override = {
 }
 
 type Activity = {
-  kind: 'none' | 'camp' | 'patrol' | 'dwell' | 'rocks' | 'comb' | 'shore' | 'seat' | 'pool' | 'tend' | 'weather' | 'back'
+  kind: 'none' | 'camp' | 'shelter' | 'patrol' | 'dwell' | 'rocks' | 'comb' | 'shore' | 'seat' | 'pool' | 'tend' | 'weather' | 'back'
   timer: number
   index: number
   /** What the islander does once there. */
@@ -537,6 +538,10 @@ type Glance = {
 
 type Npc = {
   id: NpcId
+  work: IslanderMotion['work']
+  workPhase: number
+  greetAt: number
+  greeted: boolean
   rig: IslanderRig
   cls: NavClass
   index: number
@@ -561,6 +566,7 @@ type Npc = {
   /** Ground actually covered last frame, m/s. */
   gspeed: number
   slope: number
+  crossSlope: number
   stillT: number
   setOffT: number
   going: boolean
@@ -687,6 +693,9 @@ export type TribeSimOptions = {
    * changes what anyone does).
    */
   onCue?: (id: NpcId, cue: TribeCue) => void
+  onWork?: (id: NpcId, cue: 'cast' | 'bite' | 'gather' | 'stoke') => void
+  waterAt?: (x: number, z: number, t: number) => number
+  voiceLevel?: (id: NpcId) => number
 }
 
 /**
@@ -701,6 +710,8 @@ export type TribeCue = 'look' | 'notice' | 'warn' | 'chase' | 'calm' | 'wary' | 
 /** Debug view of one islander, for the console and the brain's HUD. */
 export type NpcDebugState = {
   id: NpcId
+  work: IslanderMotion['work']
+  workPhase: number
   position: THREE.Vector3
   yaw: number
   action: NpcAction
@@ -861,6 +872,10 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
   // Oru sits across the fire from the way in, so he faces anyone coming; Tala to one side
   const oruSeat = { x: fire.x - approachX * 1.7, z: fire.z - approachZ * 1.7 }
   const talaSeat = { x: fire.x + approachZ * 1.7, z: fire.z - approachX * 1.7 }
+  const guard = {
+    x: fire.x + approachX * 2.15 - approachZ * 1.45,
+    z: fire.z + approachZ * 2.15 + approachX * 1.45,
+  }
   const poolSpot = (() => {
     const dx = fire.x - places.campPool.x
     const dz = fire.z - places.campPool.z
@@ -956,6 +971,9 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     combPoints.push({ x, z })
   }
   if (combPoints.length === 0) combPoints.push({ x: places.landing.x, z: places.landing.z })
+  const beachDistance = (p: { x: number; z: number }) => Math.hypot(p.x - cavesEdge.x, p.z - cavesEdge.z)
+  const gatheringPoint = combPoints.reduce((best, p, i) =>
+    beachDistance(p) < beachDistance(combPoints[best]) ? i : best, 0)
 
   // Kael's patrol: the shoulder above the cove, then down the coast toward camp and back
   const patrol: { x: number; z: number; fx: number; fz: number }[] = []
@@ -1181,6 +1199,7 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     group.add(rig.root)
     const n: Npc = {
       id,
+      work: undefined, workPhase: 0, greetAt: -Infinity, greeted: false,
       rig,
       cls: id === 'tala' ? 'wade' : 'dry',
       index,
@@ -1198,6 +1217,7 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
       wpR: 1.6,
       gspeed: 0,
       slope: 0,
+      crossSlope: 0,
       stillT: 10,
       setOffT: 0,
       going: false,
@@ -1310,6 +1330,8 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
   /** A seeded number between two bounds, from that islander's own dice. */
   const rnd = (n: Npc, lo: number, hi: number) => lo + n.rng() * (hi - lo)
   const byId = (id: NpcId) => npcs[ids.indexOf(id)]
+  const floor = island.meshHeightAt ?? island.heightAt
+  const contact = createContacts(group, npcs.map(n => n.rig.root), floor)
 
   // —— shared encounter state ——
   let now = 0
@@ -1320,6 +1342,8 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
   let lowTide = false
   let highTide = false
   let needSnap = true
+  let visit: 'fishing' | 'gathering' | 'shelter' | undefined
+  let stoke = 0
   let lastWhisper = ''
   let lastWhisperAt = -Infinity
   /** One line held back by the gap between whispers, said a moment later if it is still fresh. */
@@ -1753,7 +1777,8 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     const swimming = n.cls === 'wade' && depth > swimDepth
     n.swim = damp(n.swim, swimming ? 1 : 0, 3, dt)
     n.wade = clamp(depth / 0.8, 0, 1) * (1 - n.swim)
-    const yWant = swimming ? W.tide - n.rig.height * 0.8 : h
+    const onSoil = n.visible && h === island.heightAt(n.x, n.z)
+    const yWant = swimming ? W.tide - n.rig.height * 0.8 : onSoil ? floor(n.x, n.z) : h
     n.y = dt > 0 ? damp(n.y, yWant, swimming ? 4 : 12, dt) : yWant
   }
 
@@ -1891,7 +1916,9 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     // A body that turns faster than the eyes let go carries them with it
     if (Math.abs(off) > 1.5) n.gazeYaw = n.yaw + clamp(off, -1.5, 1.5)
     const c = Math.cos(n.gazePitch)
-    n.lookPt.set(n.x - Math.sin(n.gazeYaw) * c * 6, eyeOf(n) + Math.sin(n.gazePitch) * 6, n.z - Math.cos(n.gazeYaw) * c * 6)
+    const eye = n.pose === 'sit_fire' ? n.y + n.rig.height * 0.5 : eyeOf(n)
+    const range = has ? clamp(Math.hypot(n.lkx - n.x, n.lky - eye, n.lkz - n.z), 0.8, 6) : 6
+    n.lookPt.set(n.x - Math.sin(n.gazeYaw) * c * range, eye + Math.sin(n.gazePitch) * range, n.z - Math.cos(n.gazeYaw) * c * range)
     n.rig.lookAt(n.lookPt)
   }
 
@@ -1956,6 +1983,7 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     if (n.dist > 60) n.awayT += dt
     else n.awayT = 0
     if (n.awayT > 20) {
+      n.greeted = false
       n.said.seen = false
       n.said.beckon = false
       n.said.back = false
@@ -2009,6 +2037,8 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
   const yawTo = (n: Npc, x: number, z: number) => Math.atan2(-(x - n.x), -(z - n.z))
 
   function schedule(n: Npc, dt: number) {
+    n.work = undefined
+    n.workPhase = 0
     n.reach = 0
     n.act.timer -= dt
     n.stepT -= dt
@@ -2023,6 +2053,23 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
   // —— Kael's round ——
 
   function scheduleKael(n: Npc) {
+    if (stormy) {
+      if (n.act.kind !== 'shelter') {
+        setActivity(n, 'shelter')
+        goTo(n, guard.x, guard.z, WALK * 1.32, false, 0.32)
+      }
+      if (!n.arrived) {
+        n.pose = 'patrol'
+        n.doing = 'hurry under the thatch'
+      } else {
+        const out = Math.atan2(-approachX, -approachZ)
+        faceDir(n, out)
+        sweepLook(n, 'the rain', out, 0.65, 8, 0.05)
+        n.pose = 'idle'
+        n.doing = 'keep watch under the thatch'
+      }
+      return
+    }
     if (n.camp) {
       kaelPost(n)
       return
@@ -2391,7 +2438,7 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     return false
   }
 
-  /** Between tides: beachcombing along the cove. */
+  /** Between tides she digs for clams, turns the shell and stows it in the net. */
   function talaComb(n: Npc) {
     if (n.act.kind !== 'comb') {
       setActivity(n, 'comb')
@@ -2405,24 +2452,22 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     switch (n.step) {
       case R_GO:
         n.doing = 'walk the tideline'
-        if ((n.arrived || n.blocked) && n.speed < 0.12) setStep(n, R_BEND, rnd(n, 2.6, 5))
+        if ((n.arrived || n.blocked) && n.speed < 0.12) setStep(n, R_BEND, 5)
         return
       case R_BEND:
         n.hasFace = false
-        n.reach = 1
-        n.doing = 'pick along the tideline'
+        n.work = 'gather'
+        n.workPhase = Math.min(1, n.stepAge / 5)
+        n.reach = 1 - smooth01((n.workPhase - 0.49) / 0.1)
+        n.doing = n.workPhase < 0.56 ? 'dig for shellfish' : 'check the shell'
+        lookDir(n, 'her hands', n.yaw, n.reach > 0.5 ? -0.8 : -0.4)
         if (n.stepT <= 0) {
-          n.plan = n.rng() < 0.4 ? 1 : 0
-          setStep(n, R_RISE, n.plan ? rnd(n, 1.6, 2.8) : rnd(n, 0.9, 1.8))
+          setStep(n, R_RISE, rnd(n, 0.9, 1.8))
         }
         return
       case R_RISE:
         n.hasFace = false
-        if (n.plan) {
-          n.pose = 'curious_tilt'
-          n.doing = 'look at what she found'
-          lookDir(n, 'her hands', n.yaw, -0.55)
-        } else n.doing = 'straighten up'
+        n.doing = 'straighten up'
         if (n.stepT <= 0) {
           if (n.reps > 0 && patchNear(n, tmpPt)) {
             n.reps--
@@ -2471,7 +2516,10 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     }
   }
 
-  /** High water: sitting on the shore nearest the caves, watching the water over them, and now and then down to its edge. */
+  // At high water she can cast straight off the lip of the channel.
+  const castYaw = Math.atan2(cavesEdge.x - places.cavesMouth.x, cavesEdge.z - places.cavesMouth.z)
+  const CAST = 7
+  const RETIE = 8
   function talaShore(n: Npc) {
     const mouth = places.cavesMouth
     if (n.act.kind !== 'shore') {
@@ -2521,7 +2569,32 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
         return
       case 4:
         n.doing = 'go down to the water'
-        if (n.arrived || n.blocked) setStep(n, 5, rnd(n, 4.5, 7))
+        if (n.arrived || n.blocked) {
+          n.reps = 2
+          setStep(n, Math.hypot(n.x - cavesEdge.x, n.z - cavesEdge.z) < 1 ? RETIE : 5, 2)
+        }
+        return
+      case CAST:
+        faceDir(n, castYaw)
+        n.work = 'fish'
+        n.workPhase = Math.min(1, n.stepAge / 9)
+        n.doing = n.workPhase < 0.22 ? 'cast into the channel' : n.workPhase < 0.65 ? 'watch the float' : 'lift the catch'
+        lookDir(n, 'the line', castYaw, n.workPhase < 0.15 ? 0 : -0.36)
+        if (n.stepT <= 0) {
+          n.reps--
+          setStep(n, RETIE, rnd(n, 3.4, 4.8))
+        }
+        return
+      case RETIE:
+        faceDir(n, castYaw)
+        n.doing = 'watch the shallows'
+        if (n.stepT <= 0 && n.speed < 0.15 && Math.abs(angleDelta(n.yaw, castYaw)) < 0.25) {
+          if (n.reps > 0) setStep(n, CAST, 9)
+          else {
+            goTo(n, cavesShore.x, cavesShore.z, WALK * 0.7, false, 0.35)
+            setStep(n, 6, 0)
+          }
+        }
         return
       case 5:
         face(n, mouth.x, mouth.z)
@@ -2563,6 +2636,7 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
    */
   function campLife(n: Npc, seat: { x: number; z: number }, tendAt: { x: number; z: number }, poolAt: { x: number; z: number }, speed: number, other: Npc) {
     const elder = n.id === 'oru'
+    if (stormy && (n.act.kind === 'pool' || n.act.kind === 'weather')) campBack(n, seat, speed)
     const home: Activity['kind'] = elder && !n.camp ? 'seat' : 'camp'
     const fireYaw = Math.atan2(-(fire.x - seat.x), -(fire.z - seat.z))
     const pace = elder ? speed : speed * 0.7
@@ -2649,12 +2723,16 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
         switch (n.step) {
           case 0:
             n.doing = 'step round to the fire'
-            if (n.arrived || n.blocked) setStep(n, 1, rnd(n, 3, 5.5))
+            if (n.arrived || n.blocked) setStep(n, 1, elder ? 4 : rnd(n, 3, 5.5))
             return
           case 1:
           case 3:
             face(n, fire.x, fire.z)
-            n.reach = 0.7
+            if (elder && Math.hypot(n.x - fire.x, n.z - fire.z) < 2.15) {
+              n.work = 'stoke'
+              n.workPhase = Math.min(1, n.stepAge / 4)
+              lookTo(n, 'the coals', fire.x, fire.y + 0.26, fire.z)
+            } else n.reach = 0.7
             n.doing = 'feed the fire'
             if (n.stepT <= 0) {
               if (n.step === 1) setStep(n, 2, rnd(n, 1.5, 3))
@@ -2666,7 +2744,7 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
             lookTo(n, 'the fire', fire.x, fire.y + 0.5, fire.z)
             n.doing = 'watch it catch'
             if (n.stepT <= 0) {
-              if (n.rng() < 0.5) setStep(n, 3, rnd(n, 2.5, 4))
+              if (n.rng() < 0.5) setStep(n, 3, elder ? 4 : rnd(n, 2.5, 4))
               else campBack(n, seat, pace)
             }
         }
@@ -2747,7 +2825,7 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     let kind: 'pool' | 'tend' | 'weather'
     if (n.forceTend) kind = 'tend'
     else if (n.id !== 'oru') kind = stormy || r < 0.5 ? 'tend' : 'pool'
-    else if (stormy) kind = r < 0.65 ? 'tend' : 'weather'
+    else if (stormy) kind = 'tend'
     else if (n.camp) kind = r < 0.55 ? 'tend' : r < 0.85 ? 'weather' : 'pool'
     else kind = r < 0.38 ? 'pool' : r < 0.72 ? 'tend' : 'weather'
     if (n.forceTend && n.visible && n.dist < 35 && n.id === 'oru') {
@@ -2773,7 +2851,13 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     n.camp = wantsCamp(n)
     setActivity(n, 'none')
     if (n.id === 'kael') {
-      if (n.camp) {
+      if (stormy) {
+        x = guard.x
+        z = guard.z
+        fx = x + approachX
+        fz = z + approachZ
+        setActivity(n, 'shelter')
+      } else if (n.camp) {
         x = postX
         z = postZ
         fx = postX + approachX * 20
@@ -2811,15 +2895,16 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
         n.aim = Math.atan2(-(fx - x), -(fz - z))
         setStep(n, R_BEND, rnd(n, 2, 4))
       } else if (highTide) {
-        x = cavesShore.x
-        z = cavesShore.z
+        x = cavesEdge.x
+        z = cavesEdge.z
         fx = places.cavesMouth.x
         fz = places.cavesMouth.z
-        setActivity(n, 'shore', rnd(n, 25, 50))
+        setActivity(n, 'shore')
+        n.reps = 3
         n.sweep = rnd(n, 0, TAU)
-        setStep(n, 1, rnd(n, 6, 12))
+        setStep(n, CAST, 9)
       } else {
-        const i = Math.floor(n.rng() * combPoints.length)
+        const i = visit === 'gathering' ? gatheringPoint : Math.floor(n.rng() * combPoints.length)
         x = combPoints[i].x
         z = combPoints[i].z
         const f = seaFace(x, z)
@@ -2830,13 +2915,18 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
         n.reps = 1
         n.plan = 0
         n.sweep = rnd(n, 0, TAU)
-        setStep(n, R_OUT, rnd(n, 2, 4))
+        if (visit === 'gathering') setStep(n, R_BEND, 5)
+        else setStep(n, R_OUT, rnd(n, 2, 4))
       }
     } else {
       x = oruSeat.x
       z = oruSeat.z
       setActivity(n, n.camp ? 'camp' : 'seat', rnd(n, 30, 90))
       setStep(n, S_REST, rnd(n, 3, 8))
+      if (stormy) {
+        setActivity(n, 'tend')
+        setStep(n, 1, 4)
+      }
     }
     n.x = x
     n.z = z
@@ -2848,6 +2938,12 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     n.goalZ = z
     n.arrived = true
     n.pathLen = 0
+    n.pathIdx = 0
+    n.blocked = false
+    n.swim = 0
+    n.wadeFed = 0
+    n.greetAt = -Infinity
+    n.greeted = false
     n.speed = 0
     n.want = 0
     n.cruise = 0
@@ -2856,6 +2952,7 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     n.yawVel = 0
     n.gspeed = 0
     n.slope = 0
+    n.crossSlope = 0
     n.stillT = 10
     n.setOffT = 0
     n.going = false
@@ -3023,6 +3120,13 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     }
     const spearThreat = P.held === 'spear' && d < 25
     const noticed = n.alert >= 0.3
+    // He lets a quiet traveller wait out a squall at the edge of the fire.
+    // A warning already in progress, a rush or a raised weapon still counts.
+    if (stormy && !spearThreat && n.state === 'schedule' && (d > 2.1 || !noticed) && P.speed < 2) {
+      schedule(n, dt)
+      if (noticed && d < 12) lookPlayer(n)
+      return
+    }
     // Trespass: the fire's clearing, closing in on him, or simply standing in his space.
     // Just after he has calmed, only pressing in again counts.
     const tooClose = d < 5.5
@@ -3181,6 +3285,14 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     const noticed = n.alert >= 0.3
     const threat = P.held === 'spear' || (P.speed > 2.0 && n.approach > 1.4 && d < 16)
     const inWater = n.swim > 0.5
+    // A quiet onlooker can watch a whole cast. Crowding her or rushing in
+    // interrupts the work and hands back to her usual encounter behaviour.
+    if (n.state === 'schedule' && !threat && d >= 2.25 && P.speed < 1.55 &&
+        (n.camp || n.act.kind === 'shore' || n.act.kind === 'comb')) {
+      schedule(n, dt)
+      if (noticed && d < 12 && !n.work) farLooks(n, 0.9, 1.8, 3, 6, 0.2)
+      return
+    }
     if (n.state === 'wary') {
       const dx = n.x - P.x
       const dz = n.z - P.z
@@ -3306,6 +3418,11 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
   function thinkOru(n: Npc, dt: number) {
     const d = n.dist
     const noticed = n.alert >= 0.3
+    if (n.state === 'schedule' && d >= 2.55 && P.speed < 1.6 && P.held !== 'spear') {
+      schedule(n, dt)
+      if (!n.work && noticed && d < 14) farLooks(n, 2, 4, 6, 10, 0.7)
+      return
+    }
     if (n.state === 'watch') {
       if (n.alert < 0.12 || d > 30) {
         n.state = 'schedule'
@@ -3512,11 +3629,50 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
 
   // —— the frame ——————————————————————————————————————————————
 
+  function canGreet(n: Npc) {
+    return (n.state === 'schedule' || n.state === 'curious' || n.state === 'watch') &&
+      n.dist >= 2.25 && n.dist < 10 && n.swim < .2 && P.held !== 'spear' && P.speed < 1.6 &&
+      (n.id !== 'kael' || (stormy && n.act.kind === 'shelter' && n.arrived))
+  }
+
+  /** Finish the work in hand before greeting someone. The visitor can
+   * always interrupt by approaching too closely or brandishing the spear. */
+  function greeting(n: Npc) {
+    if (!canGreet(n)) {
+      n.greetAt = -Infinity
+      return false
+    }
+    if (!n.greeted && n.alert >= 0.3 && n.speed < 0.12 && (n.snap.heard || n.snap.seen)) {
+      n.greeted = true
+      const afterWork = n.work && n.work !== 'greet' ? n.stepT + .25 : 0
+      n.greetAt = now + Math.max(afterWork, n.id === 'oru' ? 1.35 : n.id === 'kael' ? .85 : .38)
+    }
+    const age = now - n.greetAt
+    if (age < 0 || age >= 2.5 || n.speed > 0.18 || (n.work && n.work !== 'greet')) return false
+    pause(n)
+    lookPlayer(n, 4)
+    if (n.pose !== 'sit_fire') {
+      n.pose = 'idle'
+      face(n, P.x, P.z)
+    }
+    n.work = 'greet'
+    n.workPhase = age / 2.5
+    n.doing = n.id === 'kael' ? 'raise a cautious hand' : 'wave hello'
+    return true
+  }
+
   function think(n: Npc, dt: number) {
-    if (!thinkAi(n)) {
-      if (n.id === 'kael') thinkKael(n, dt)
-      else if (n.id === 'tala') thinkTala(n, dt)
-      else thinkOru(n, dt)
+    const aiBusy = thinkAi(n)
+    const waveReply = lastGesture === 'wave' && now - lastGestureAt < 4 &&
+      (n.ai?.action === 'watch' || n.ai?.action === 'idle')
+    if ((aiBusy && !waveReply) || !greeting(n)) {
+      n.work = undefined
+      n.workPhase = 0
+      if (!aiBusy) {
+        if (n.id === 'kael') thinkKael(n, dt)
+        else if (n.id === 'tala') thinkTala(n, dt)
+        else thinkOru(n, dt)
+      }
     }
     // A sitting pose needs the islander stopped; nobody sits on the move
     if (n.pose === 'sit_fire' && (!n.arrived || n.speed > 0.15)) n.pose = 'idle'
@@ -3654,7 +3810,14 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
       needSnap = false
       stormRising = W.storm > 0.32
       wasLight = W.daylight > 0.5
-      for (const n of npcs) snapToSchedule(n)
+      if (visit) {
+        // A deliberate time jump to a different part of the day. Keep
+        // inventory, trust, quest progress and the landing grace clock.
+        const landed = firstLandAt
+        resetEncounters()
+        firstLandAt = landed
+        visit = undefined
+      } else for (const n of npcs) snapToSchedule(n)
     }
 
     // Each has their own hour for going in, and the girl is the first to turn for home
@@ -3682,6 +3845,7 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
 
     const refX = camera ? camera.position.x : player.x
     const refZ = camera ? camera.position.z : player.z
+    stoke = 0
     for (const n of npcs) {
       const dRef = Math.hypot(n.x - refX, n.z - refZ)
       const wasVisible = n.visible
@@ -3716,6 +3880,7 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
         n.yawVel = 0
         n.gspeed = 0
         n.slope = 0
+        n.crossSlope = 0
         n.faceYaw = n.yaw
         n.gazeOn = false
       }
@@ -3729,7 +3894,20 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
       n.doing = ''
       // Bending to something is the schedule's to ask for, frame by frame; nobody stays bent while they watch a stranger
       n.reach = 0
+      const prevWork = n.work
+      const prevPhase = n.workPhase
       think(n, dt)
+      if (n.work) {
+        const p = n.workPhase
+        const last = n.work === prevWork && prevPhase <= p ? prevPhase : 0
+        if (n.work === 'stoke') {
+          stoke = smooth01((p - .48) / .1) * (1 - smooth01((p - .7) / .24))
+          if (last < .52 && p >= .52) opts.onWork?.(n.id, 'stoke')
+        } else if (n.work === 'fish') {
+          if (last < .105 && p >= .105) opts.onWork?.(n.id, 'cast')
+          if (last < .65 && p >= .65) opts.onWork?.(n.id, 'bite')
+        } else if (n.work === 'gather' && last < .47 && p >= .47) opts.onWork?.(n.id, 'gather')
+      }
       applyGlance(n)
       if (opts.onCue) cues(n)
       move(n, dt)
@@ -3740,24 +3918,39 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
       rig.setPose(n.pose)
       updateGaze(n, dt)
       forward.set(-Math.sin(n.yaw), 0, -Math.cos(n.yaw))
-      const hAhead = ground(n.x + forward.x * 0.6, n.z + forward.z * 0.6)
+      const footing = n.dist < 24 && ground(n.x, n.z) === island.heightAt(n.x, n.z) ? floor : ground
+      const hAhead = footing(n.x + forward.x * 0.4, n.z + forward.z * 0.4)
       // The slope under the feet, eased so a turn on a hillside does not pop them
-      n.slope = damp(n.slope, n.swim > 0.5 ? 0 : (hAhead - ground(n.x, n.z)) / 0.6, 8, dt)
+      n.slope = damp(n.slope, n.swim > 0.5 ? 0 : (hAhead - footing(n.x, n.z)) / 0.4, 8, dt)
+      const across = n.swim > 0.5 || n.dist > 16 ? 0 :
+        (footing(n.x - forward.z * 0.25, n.z + forward.x * 0.25) -
+          footing(n.x + forward.z * 0.25, n.z - forward.x * 0.25)) * 2
+      n.crossSlope = damp(n.crossSlope, across, 8, dt)
       // Arms come up for balance when someone pushes through water, and drop again when they stand in it
       n.wadeFed = n.wade * (0.3 + 0.7 * smooth01(n.speed / 0.45))
       motion.speed = n.speed
       motion.turnRate = n.turnRate
       motion.wading = n.wadeFed
       motion.slope = n.slope
+      motion.crossSlope = n.crossSlope
       motion.reach = n.reach
+      motion.work = n.work
+      motion.workPhase = n.workPhase
+      motion.holdRod = n.act.kind === 'shore' && n.step === RETIE && n.state === 'schedule' && !n.ai
+      motion.waterY = n.work === 'fish' ? opts.waterAt?.(
+        n.x + forward.x * 2.8 - forward.z * .25, n.z + forward.z * 2.8 + forward.x * .25, t,
+      ) ?? W.tide : W.tide
       motion.swim = n.swim
+      motion.voice = opts.voiceLevel?.(n.id) ?? 0
+      motion.contact = n.lk === 'you' && n.dist < 5
       rig.update(dt, t, motion)
     }
+    contact(refX, refZ)
   }
 
   // —— the brain's control surface —————————————————————————————
 
-  function applyAiDecision(npcId: NpcId, action: NpcAction, pose?: NpcPose) {
+  function applyAiDecision(npcId: NpcId, action: NpcAction, pose?: NpcPose, spoken?: string, gesture?: PlayerGesture) {
     const n = byId(npcId)
     if (!n || n.state === 'captured') return
     let act = action
@@ -3765,6 +3958,19 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     if (n.id !== 'kael') {
       if (act === 'attack_chase') act = 'step_back'
       if (act === 'warn' || act === 'stalk') act = 'watch'
+    }
+    n.rig.react(act, spoken)
+    // A friendly wave interrupts the cast for a moment. Keep their place in
+    // the day's routine so they can get back to work when the hand drops.
+    if (gesture === 'wave' && (action === 'watch' || action === 'idle') &&
+        n.state === 'schedule' && !n.ai && n.speed < .18 && canGreet(n)) {
+      if (n.work === 'greet') return
+      if (n.act.kind === 'shore' && n.step === CAST) setStep(n, RETIE, 1.35)
+      if (n.act.kind === 'comb' && n.step === R_BEND) setStep(n, R_RISE, .8)
+      n.work = undefined
+      n.greeted = true
+      n.greetAt = now
+      return
     }
     const refresh = n.ai !== null && n.ai.action === act
     if (refresh && n.ai) {
@@ -3928,8 +4134,13 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
       }
     }
     if (!best) return null
+    const quiet = best.state === 'schedule' && !best.ai && P.held !== 'spear'
     return {
       id: best.id,
+      routine: !quiet ? undefined : best.act.kind === 'shelter' ? 'guard'
+        : best.act.kind === 'comb' ? 'gathering'
+        : best.act.kind === 'shore' && (best.step === CAST || best.step === RETIE) ? 'fishing'
+        : best.id !== 'kael' && Math.hypot(best.x - fire.x, best.z - fire.z) < 4 ? 'hearth' : undefined,
       position: new THREE.Vector3(best.x, best.y, best.z),
       distance: Math.hypot(best.x - playerPos.x, best.y - playerPos.y, best.z - playerPos.z),
       pose: best.pose,
@@ -3941,6 +4152,8 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     const n = byId(id)
     return {
       id,
+      work: n.work,
+      workPhase: n.workPhase,
       position: new THREE.Vector3(n.x, n.y, n.z),
       yaw: n.yaw,
       action: effectiveAction(n),
@@ -4034,8 +4247,13 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
       const hold = n.id === 'oru' ? rnd(n, 5, 8) : n.id === 'tala' ? rnd(n, 1.5, 2.6) : rnd(n, 3, 5)
       if (gesture === 'drop_bag') glance(n, 'the bag on the ground', -2, delay, hold, 3, P.x, P.ground + 0.2, P.z)
       else glance(n, gesture === 'offer_cash' ? 'the paper in the air' : 'what you did', -1, delay, hold, 3)
-      // A wave gets the girl's chin, lifted: not quite a greeting
-      if (n.id === 'tala' && gesture === 'wave') n.tiltUntil = now + delay + 2.2
+      if (gesture === 'wave' && P.held !== 'spear') {
+        if (n.id === 'tala') n.tiltUntil = now + delay + 2.2
+        if (now < n.greetAt || now - n.greetAt > 2.5) {
+          n.greeted = true
+          n.greetAt = now + delay + (n.work && n.work !== 'greet' ? Math.max(0, n.stepT) : 0)
+        }
+      }
     }
   }
 
@@ -4047,6 +4265,7 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
 
   /** Where everything the schedules use ended up on this island, for debugging and the brain's map. */
   const layout = {
+    approachX, approachZ, guard, castYaw, gathering: combPoints[gatheringPoint],
     kaelPost: { x: postX, z: postZ },
     oruSeat,
     talaSeat,
@@ -4085,6 +4304,12 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     group,
     places,
     layout,
+    get stoke() { return stoke },
+    startVisit(place: NonNullable<typeof visit>) {
+      visit = place
+      needSnap = true
+      P.lastX = P.lastZ = NaN
+    },
     testRoute,
     update,
     applyAiDecision,

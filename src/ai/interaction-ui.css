@@ -132,6 +132,31 @@
 .ww-dock[data-npc="oru"] { --enter: 0.85s; --beat: 95ms; --shade: 26 22 16; }
 .ww-dock > * { transition: opacity 0.24s ease, transform 0.24s ease; }
 .ww-dock button { pointer-events: auto; }
+.ww-dock.ww-observing > :not(.ww-watch), .ww-dock.ww-observing::before, .ww-dock.ww-observing::after { display: none; }
+.ww-watch {
+  position: fixed;
+  left: 50%;
+  bottom: var(--foot);
+  transform: translateX(-50%);
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  padding: 0.28rem;
+  border: 1px solid var(--line);
+  border-radius: 2rem;
+  background: #08252bd4;
+  white-space: nowrap;
+}
+.ww-watch strong { font: 1.22rem var(--serif); color: var(--sand); margin: 0 .5rem 0 .8rem; }
+.ww-watch button { padding-inline: .85rem; background: #fff1; }
+.ww-watch kbd { margin-left: .4rem; color: var(--sand); }
+body.touch-ui .ww-watch kbd { display: none; }
+@media (max-width: 580px) and (min-height: 441px) {
+  body.touch-ui .ww-watch { top: calc(var(--top) + 3.95rem); bottom: auto; }
+}
+@media (max-width: 520px) and (max-height: 440px) {
+  .ww-watch strong { display: none; }
+}
 /* Shade for the words, like cloud over the top of the view. Not a box. */
 .ww-dock::before, .ww-dock::after {
   content: "";
@@ -499,6 +524,60 @@ body.touch-ui .ww-gesture-rail kbd, body.touch-ui .ww-interact-key { display: no
   .ww-translation::before { margin-bottom: 0.1rem; }
   .ww-guess { font-size: 0.84rem; }
   .ww-choices { gap: 0.25rem; }
+}
+
+/* Reserve the reply and gesture rows before laying out dialogue. Long lines can
+   scroll inside the remaining space instead of falling behind a thumb target. */
+body.touch-ui .ww-dock[data-kind="npc"] {
+  grid-template-rows: minmax(0, 1fr) auto;
+  grid-template-areas: "said said" "replies hands";
+  row-gap: 0.5rem;
+}
+body.touch-ui .ww-dock[data-kind="npc"] .ww-card {
+  position: static;
+  min-height: 0;
+}
+body.touch-ui .ww-dock[data-kind="npc"] .ww-said {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+}
+/* Pass look-drags through short lines wherever overflow queries are supported. */
+body.touch-ui .ww-dock[data-kind="npc"] .ww-said:not([data-first]) { pointer-events: auto; }
+@supports (container-type: scroll-state) {
+  body.touch-ui .ww-dock[data-kind="npc"] .ww-said:not([data-first]) { container-type: scroll-state; pointer-events: none; }
+  @container scroll-state(scrollable: y) {
+    body.touch-ui .ww-said > p { pointer-events: auto; }
+  }
+}
+@media (max-height: 740px) {
+  body.touch-ui .ww-dock[data-kind="npc"] .ww-encounter-heading strong { flex: 0 0 auto; font-size: 1.3rem; }
+  body.touch-ui .ww-rule { margin-top: 0.35rem; }
+  body.touch-ui .ww-status { min-height: 0; padding: 0.25rem 0; }
+}
+@media (orientation: landscape) and (max-height: 380px) {
+  body.touch-ui .ww-dock[data-kind="npc"] .ww-gesture-rail {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 12rem;
+    min-width: 0;
+    max-width: 100%;
+    align-self: end;
+  }
+  body.touch-ui .ww-dock[data-kind="npc"] .ww-gesture-rail button {
+    padding: 0.2rem 0.4rem;
+    white-space: normal;
+    justify-content: center;
+    text-align: center;
+  }
+  body.touch-ui .ww-dock[data-kind="npc"] .ww-gesture-rail button:last-child { grid-column: 1 / -1; }
+  body.touch-ui .ww-dock[data-kind="npc"] .ww-choices { max-width: 100%; }
+  body.touch-ui .ww-choices button { padding: 0.25rem 0.55rem; }
+}
+@media (orientation: landscape) and (max-width: 600px) {
+  body.touch-ui .ww-dock[data-kind="npc"] .ww-encounter-heading small { display: none; }
+  body.touch-ui .ww-dock[data-kind="npc"] .ww-caption { line-height: 1.28; padding-inline: 1rem; }
+  body.touch-ui .ww-voice.is-line { font-size: 0.95rem; line-height: 1.15; }
 }
 
 /* —— dialogs: field notes, speaking, the last card. Same family as the World panel. —— */

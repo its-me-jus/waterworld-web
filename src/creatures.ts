@@ -11,9 +11,8 @@ import { sampleOcean } from './waves'
  *  - Sea turtles that drift around the wreck reef and the island shelf.
  *  - Manta rays gliding in the blue off the wreck.
  *
- * None of it reacts to you or asks anything of you. They are modelled as plain
- * stylised forms (like the rest of the world) and animated by bending the mesh
- * along its length, which is all it takes to read as a swimming animal.
+ * The coral garden turtle watches passing swimmers, then banks away if
+ * approached. The other animals follow their own routes.
  */
 
 const TAU = Math.PI * 2
@@ -28,7 +27,7 @@ const damp = (current: number, target: number, lambda: number, dt: number) =>
   current + (target - current) * (1 - Math.exp(-lambda * dt))
 const rand = (lo: number, hi: number) => lo + Math.random() * (hi - lo)
 /** Shortest signed angle from a to b. */
-const angleDelta = (a: number, b: number) => ((b - a + Math.PI * 3) % TAU) - Math.PI
+const angleDelta = (a: number, b: number) => Math.atan2(Math.sin(b - a), Math.cos(b - a))
 
 /** Vertex colours are read in working (linear) space, so go through Color. */
 function paint(geo: THREE.BufferGeometry, pick: (x: number, y: number, z: number, ny: number) => THREE.Color) {
@@ -262,6 +261,9 @@ type Turtle = {
   head: THREE.Group
   home: THREE.Vector2
   radius: number
+  effort: number
+  stroke: number
+  bank: number
   heading: number
   turn: number
   depth: number
@@ -419,6 +421,8 @@ export type CreatureDeps = {
   }
   /** A shore point on the landing cove, to keep a turtle near the beach. */
   cove: { x: number; z: number }
+  /** Position of the first school and the profile of the living coral. */
+  reef?: { home: { x: number; z: number }; top: (x: number, z: number) => number }
   lowPower: boolean
   pixelRatio: number
   /** Optional hook so surface breaches can stir bioluminescence after dark. */
@@ -613,6 +617,9 @@ export function createCreatures(scene: THREE.Scene, deps: CreatureDeps) {
       ...parts,
       home: new THREE.Vector2(hx, hz),
       radius,
+      effort: 0,
+      stroke: 0,
+      bank: 0,
       heading,
       turn: 0,
       depth,
@@ -625,11 +632,24 @@ export function createCreatures(scene: THREE.Scene, deps: CreatureDeps) {
     t.group.scale.setScalar(rand(0.95, 1.25))
     group.add(t.group)
     turtles.push(t)
+    return t
   }
   const w = deps.wreckCentre
   addTurtle(w.x + 8, w.z + 6, 22, 4.5)
   addTurtle(w.x - 10, w.z - 8, 18, 6.5)
-  addTurtle(deps.cove.x - 30, deps.cove.z + 26, 26, 3.2)
+  const reef = deps.reef
+  const resident = reef ? addTurtle(reef.home.x, reef.home.z, 3.6, 1.5) : undefined
+  if (reef && resident) {
+    // Cross the channel on the first descent, then forage around the bank.
+    resident.x = reef.home.x - 0.8
+    resident.z = reef.home.z + 0.9
+    resident.y = -1.42
+    resident.heading = -0.65
+    resident.phase = 2.1
+    resident.group.scale.setScalar(0.94)
+  } else {
+    addTurtle(deps.cove.x - 30, deps.cove.z + 26, 26, 3.2)
+  }
   if (!deps.lowPower) addTurtle(deps.island.centre.x - 150, deps.island.centre.z + 60, 30, 4)
 
   const probe = { x: 0, y: 0, z: 0 }
@@ -641,30 +661,61 @@ export function createCreatures(scene: THREE.Scene, deps: CreatureDeps) {
     if (!near) return
 
     // A lazy, wandering heading that drifts back toward home when it strays
-    tu.turn = damp(tu.turn, Math.sin(t * 0.13 + tu.phase) * 0.25 + Math.sin(t * 0.31 + tu.phase * 2) * 0.12, 0.8, dt)
+    const wander = Math.sin(t * 0.13 + tu.phase) * 0.25 + Math.sin(t * 0.31 + tu.phase * 2) * 0.12
     const toHome = Math.atan2(-(tu.home.x - tu.x), -(tu.home.y - tu.z))
     const dist = Math.hypot(tu.home.x - tu.x, tu.home.y - tu.z)
+    let glance = 0, lift = 0
+    if (tu === resident) {
+      const dy = tu.y - cam.position.y
+      const range = Math.hypot(dx, dy, dz)
+      const watch = 1 - smooth(2.4, 5.4, range)
+      const flee = 1 - smooth(1.6, 3.4, range)
+      const bearing = angleDelta(tu.heading, Math.atan2(dx, dz))
+      // Turn its gaze first. When approached from ahead, break to one side.
+      glance = clamp(bearing, -.48, .48) * watch * (1 - flee)
+      lift = clamp(-dy * .14, -.22, .18) * watch
+      tu.effort = damp(tu.effort, flee, flee > tu.effort ? 4 : 1.15, dt)
+      const veer = (bearing > 0 ? -1 : 1) * (Math.PI - Math.abs(bearing))
+      const back = clamp(angleDelta(tu.heading, toHome), -1, 1) * smooth(tu.radius - 1, tu.radius + 1, dist)
+      tu.turn = damp(tu.turn, (wander + back) * (1 - flee) + clamp(veer, -1.9, 1.9) * flee, 3, dt)
+      tu.bank = damp(tu.bank, clamp(-tu.turn * .28, -.41, .41), 3.5, dt)
+      tu.stroke = (tu.stroke + dt * (.28 + .39 * tu.effort)) % 1
+    } else {
+      tu.turn = damp(tu.turn, wander, 0.8, dt)
+    }
     let steer = tu.turn
-    if (dist > tu.radius) steer += clamp(angleDelta(tu.heading, toHome), -1, 1) * 0.9
+    if (tu !== resident && dist > tu.radius) steer += clamp(angleDelta(tu.heading, toHome), -1, 1) * 0.9
     // Shallow or rock-bound: turn away from the island shelf
     const ahead = deps.island.heightAt(tu.x - Math.sin(tu.heading) * 5, tu.z - Math.cos(tu.heading) * 5)
     if (ahead > -2.2) steer += 1.4
     tu.heading += steer * dt
     // Recover slowly, drive both foreflippers down, then coast with them spread.
-    const cycle = (t * .28 + tu.phase / TAU) % 1
+    const cycle = tu === resident ? tu.stroke : (t * .28 + tu.phase / TAU) % 1
     const recovery = smooth(0, .36, cycle)
     const drive = smooth(.36, .56, cycle)
     const glide = smooth(.56, .82, cycle)
-    const speed = .78 + .32 * (drive - glide)
+    const speed = .78 + .32 * (drive - glide) + tu.effort * .86
     tu.x -= Math.sin(tu.heading) * speed * dt
     tu.z -= Math.cos(tu.heading) * speed * dt
 
     const surface = sampleOcean(tu.x, tu.z, t).y
     const floor = deps.island.heightAt(tu.x, tu.z)
-    const targetDepth = tu.depth + Math.sin(t * 0.11 + tu.phase * 1.7) * 1.4
-    const targetY = Math.max(surface - targetDepth, floor + 1.0)
+    const targetDepth = tu.depth + Math.sin(t * 0.11 + tu.phase * 1.7) * (tu === resident ? .31 : 1.4)
+    let targetY = Math.max(surface - targetDepth, floor + 1.0)
+    let clearance = -Infinity
+    if (tu === resident && reef) {
+      // Start climbing before the nose reaches the next coral head.
+      const sx = -Math.sin(tu.heading), sz = -Math.cos(tu.heading)
+      const left = reef.top(tu.x + sz * .7, tu.z - sx * .7)
+      const right = reef.top(tu.x - sz * .7, tu.z + sx * .7)
+      clearance = Math.max(reef.top(tu.x, tu.z), reef.top(tu.x + sx * .6, tu.z + sz * .6), left, right) + .42
+      const aheadX = tu.x + sx, aheadZ = tu.z + sz
+      const ridge = Math.max(reef.top(aheadX + sz * .7, aheadZ - sx * .7),
+        reef.top(aheadX - sz * .7, aheadZ + sx * .7), reef.top(tu.x + sx * 1.4, tu.z + sz * 1.4))
+      targetY = Math.max(targetY, clearance, ridge + .56)
+    }
     const prevY = tu.y
-    tu.y = damp(tu.y, targetY, 0.6, dt)
+    tu.y = Math.max(clearance, damp(tu.y, targetY, tu === resident && targetY > tu.y ? 2.6 : 0.6, dt))
     tu.pitch = damp(tu.pitch, Math.atan2(tu.y - prevY, speed * dt) * 0.5, 3, dt)
 
     probe.x = tu.x
@@ -673,14 +724,14 @@ export function createCreatures(scene: THREE.Scene, deps: CreatureDeps) {
     deps.wreckResolve(probe)
     deps.island.resolve(probe)
     tu.x = probe.x
-    tu.y = Math.min(probe.y, surface - 0.9)
+    tu.y = Math.min(probe.y, surface - (tu === resident ? .32 : .9))
     tu.z = probe.z
 
     tu.group.position.set(tu.x, tu.y, tu.z)
     dummy.rotation.set(0, 0, 0)
     dummy.rotateY(tu.heading + Math.PI / 2)
     dummy.rotateZ(tu.pitch)
-    dummy.rotateX(Math.sin(t * 0.7 + tu.phase) * 0.06)
+    dummy.rotateX(Math.sin(t * 0.7 + tu.phase) * 0.06 + tu.bank)
     tu.group.quaternion.copy(dummy.quaternion)
 
     const flap = -.12 - .53 * recovery + 1.40 * drive - .87 * glide
@@ -690,8 +741,8 @@ export function createCreatures(scene: THREE.Scene, deps: CreatureDeps) {
     const rudder = clamp(steer, -.6, .6)
     tu.rearL.rotation.x = .12 + rudder * .50
     tu.rearR.rotation.x = -.12 + rudder * .50
-    tu.head.rotation.y = rudder * .28
-    tu.head.rotation.z = .055 * Math.cos(cycle * TAU)
+    tu.head.rotation.y = damp(tu.head.rotation.y, rudder * .28 + glance, 6, dt)
+    tu.head.rotation.z = .055 * Math.cos(cycle * TAU) + lift
   }
 
   // —— manta rays ——

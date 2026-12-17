@@ -1,204 +1,202 @@
 import type { InputState } from './input'
 
-type Stick = {
-  root: HTMLElement
-  knob: HTMLElement
-  active: boolean
-  id: number | null
-  originX: number
-  originY: number
-  dx: number
-  dy: number
-  radius: number
+type Mode = 'glide' | 'walk' | 'swim'
+
+const LOOK_KEY = 'ww-look-speed'
+function savedSpeed() {
+  try {
+    const speed = Number(localStorage.getItem(LOOK_KEY))
+    if (speed >= 50 && speed <= 160) return speed
+  } catch { /* Browsing with storage blocked. */ }
+  return 100
 }
 
-function makeStick(id: string, label: string): Stick {
-  const root = document.createElement('div')
-  root.className = `stick stick-${id}`
-  root.innerHTML = `<div class="stick-knob"></div><span class="stick-label">${label}</span>`
-  const knob = root.querySelector('.stick-knob') as HTMLElement
-  return {
-    root,
-    knob,
-    active: false,
-    id: null,
-    originX: 0,
-    originY: 0,
-    dx: 0,
-    dy: 0,
-    radius: 54,
+/** One owner per control. A second finger can look or change stance without
+ * stealing the stick, and a cancelled touch must never trigger an action. */
+function bindHold(button: HTMLButtonElement) {
+  let id: number | null = null
+  const release = () => {
+    id = null
+    button.classList.remove('active')
   }
+  button.addEventListener('pointerdown', e => {
+    if (id !== null || e.button !== 0) return
+    e.preventDefault()
+    id = e.pointerId
+    button.setPointerCapture(id)
+    button.classList.add('active')
+  })
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture'] as const) {
+    button.addEventListener(type, e => { if (id === e.pointerId) release() })
+  }
+  return { release, get held() { return id !== null } }
 }
 
-function setKnob(stick: Stick) {
-  stick.knob.style.transform = `translate(calc(-50% + ${stick.dx}px), calc(-50% + ${stick.dy}px))`
-}
-
-function resetStick(stick: Stick) {
-  stick.active = false
-  stick.id = null
-  stick.dx = 0
-  stick.dy = 0
-  setKnob(stick)
-}
-
-export function createTouchControls(parent: HTMLElement) {
+export function createTouchControls(parent: HTMLElement, toggleStance: () => void) {
   const wrap = document.createElement('div')
   wrap.id = 'touch-controls'
+  wrap.innerHTML = `
+    <div class="look-pad" aria-label="Look"></div>
+    <div class="stick stick-move" aria-label="Move">
+      <svg class="stick-dial" viewBox="0 0 112 112" aria-hidden="true">
+        <circle cx="56" cy="56" r="49" stroke-dasharray="1 8.621" />
+        <path d="M49 13 L56 7 L63 13 M7 56h6 M99 56h6 M56 99v6" />
+      </svg>
+      <div class="stick-bearing"></div>
+      <div class="stick-knob"></div><span class="stick-label">MOVE</span>
+    </div>
+    <div class="touch-actions">
+      <button type="button" class="touch-btn" data-act="stance" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <g class="lower"><circle cx="15" cy="4" r="2"/><path d="M16 12l-4-4-6 5 7 3-5 5H3m3-8 11 1 3 7"/></g>
+          <g class="stand"><circle cx="12" cy="4" r="2"/><path d="M12 8v6l-4 7m4-7 4 7M5 13l7-5 7 5"/></g>
+        </svg>
+        <small></small>
+      </button>
+      <button type="button" class="touch-btn" data-act="rise" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true">
+          <path class="up" d="M6 10l6-6 6 6M12 4v10M3 19q2.25-2 4.5 0t4.5 0 4.5 0 4.5 0"/>
+          <path class="flare" d="M2 11a10 8 0 0 1 20 0H2zm1 0 7 8h4l7-8m-14 0 4 8m6-8-4 8"/>
+        </svg>
+        <small></small>
+      </button>
+      <button type="button" class="touch-btn touch-dive" data-act="dive" aria-label="Dive" hidden>
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 14l6 6 6-6M12 20V10M3 5q2.25-2 4.5 0t4.5 0 4.5 0 4.5 0"/></svg>
+        <small>Dive</small>
+      </button>
+    </div>`
   parent.appendChild(wrap)
-
-  // Full-screen drag surface for look — sits under the move stick & swim buttons
-  const lookPad = document.createElement('div')
-  lookPad.className = 'look-pad'
-  lookPad.setAttribute('aria-label', 'Look')
-  wrap.appendChild(lookPad)
-
-  const move = makeStick('move', 'MOVE')
-  wrap.appendChild(move.root)
-
-  const actions = document.createElement('div')
-  actions.className = 'touch-actions'
-  actions.innerHTML = `
-    <button type="button" class="touch-btn" data-act="rise" aria-label="Swim up"><span aria-hidden="true">↑</span><small>RISE</small></button>
-    <button type="button" class="touch-btn touch-dive" data-act="dive" aria-label="Dive"><span aria-hidden="true">↓</span><small>DIVE</small></button>
-  `
-  wrap.appendChild(actions)
-
-  let rise = false
-  let dive = false
-  let lookDeltaX = 0
-  let lookDeltaY = 0
+  const lookPad = wrap.querySelector<HTMLElement>('.look-pad')!
+  const stick = wrap.querySelector<HTMLElement>('.stick-move')!
+  const label = stick.querySelector<HTMLElement>('.stick-label')!
+  const knob = stick.querySelector<HTMLElement>('.stick-knob')!
+  const bearing = stick.querySelector<HTMLElement>('.stick-bearing')!
+  const riseButton = wrap.querySelector<HTMLButtonElement>('[data-act="rise"]')!
+  const diveButton = wrap.querySelector<HTMLButtonElement>('[data-act="dive"]')!
+  const stance = wrap.querySelector<HTMLButtonElement>('[data-act="stance"]')!
+  const rise = bindHold(riseButton)
+  const dive = bindHold(diveButton)
+  let mode: Mode | undefined
+  let low = false
+  let speed = savedSpeed()
+  let moveId: number | null = null
+  let originX = 0, originY = 0, strafe = 0, forward = 0
   let lookId: number | null = null
-  let lookLastX = 0
-  let lookLastY = 0
+  let lookLastX = 0, lookLastY = 0, lookDeltaX = 0, lookDeltaY = 0
 
-  const bindHold = (btn: HTMLButtonElement, set: (v: boolean) => void) => {
-    const on = (e: Event) => {
-      e.preventDefault()
-      set(true)
-      btn.classList.add('active')
-    }
-    const off = (e: Event) => {
-      e.preventDefault()
-      set(false)
-      btn.classList.remove('active')
-    }
-    btn.addEventListener('pointerdown', on)
-    btn.addEventListener('pointerup', off)
-    btn.addEventListener('pointercancel', off)
-    btn.addEventListener('pointerleave', off)
+  const releaseMove = () => {
+    moveId = null
+    strafe = forward = 0
+    stick.classList.remove('active', 'moving')
+    knob.style.transform = ''
   }
-
-  bindHold(actions.querySelector('[data-act="rise"]') as HTMLButtonElement, (v) => {
-    rise = v
-  })
-  bindHold(actions.querySelector('[data-act="dive"]') as HTMLButtonElement, (v) => {
-    dive = v
-  })
-
-  const startStick = (stick: Stick, e: PointerEvent) => {
-    const rect = stick.root.getBoundingClientRect()
-    stick.active = true
-    stick.id = e.pointerId
-    stick.originX = rect.left + rect.width / 2
-    stick.originY = rect.top + rect.height / 2
-    stick.root.setPointerCapture(e.pointerId)
-    moveStick(stick, e)
+  function moveStick(e: PointerEvent) {
+    if (moveId !== e.pointerId) return
+    const x = e.clientX - originX, y = e.clientY - originY
+    const length = Math.hypot(x, y)
+    // Six quiet pixels, then a progressively longer stride. Preserve the
+    // angle through the full circle so a diagonal never gets a speed boost.
+    const throwRatio = Math.min(1, Math.max(0, (length - 6) / 44))
+    const strength = throwRatio * (0.46 + 0.54 * throwRatio)
+    const scale = strength / Math.max(1, length)
+    strafe = x * scale
+    forward = -y * scale
+    const travel = Math.min(0.68, 34 / Math.max(1, length))
+    knob.style.transform = `translate(calc(-50% + ${x * travel}px), calc(-50% + ${y * travel}px))`
+    stick.classList.toggle('moving', strength > 0)
+    bearing.style.transform = `rotate(${Math.atan2(x, -y)}rad)`
   }
-
-  const moveStick = (stick: Stick, e: PointerEvent) => {
-    if (!stick.active || stick.id !== e.pointerId) return
-    let dx = e.clientX - stick.originX
-    let dy = e.clientY - stick.originY
-    const len = Math.hypot(dx, dy)
-    if (len > stick.radius) {
-      dx = (dx / len) * stick.radius
-      dy = (dy / len) * stick.radius
-    }
-    stick.dx = dx
-    stick.dy = dy
-    setKnob(stick)
-  }
-
-  move.root.addEventListener('pointerdown', (e) => {
+  stick.addEventListener('pointerdown', e => {
+    if (moveId !== null || e.button !== 0) return
     e.preventDefault()
-    startStick(move, e)
+    const rect = stick.getBoundingClientRect()
+    const cx = rect.left + rect.width / 2, cy = rect.top + rect.height / 2
+    // A thumb landing near centre starts at rest. A tap on the rim still
+    // moves immediately, even before the first drag.
+    const bias = Math.min(1, Math.max(0, (50 - Math.hypot(e.clientX - cx, e.clientY - cy)) / 34))
+    originX = cx + (e.clientX - cx) * bias
+    originY = cy + (e.clientY - cy) * bias
+    moveId = e.pointerId
+    stick.setPointerCapture(moveId)
+    stick.classList.add('active')
+    moveStick(e)
   })
-  move.root.addEventListener('pointermove', (e) => {
+  stick.addEventListener('pointermove', moveStick)
+  lookPad.addEventListener('pointerdown', e => {
+    if (lookId !== null || e.button !== 0) return
     e.preventDefault()
-    moveStick(move, e)
-  })
-  const endMove = (e: PointerEvent) => {
-    if (move.id === e.pointerId) resetStick(move)
-  }
-  move.root.addEventListener('pointerup', endMove)
-  move.root.addEventListener('pointercancel', endMove)
-
-  lookPad.addEventListener('pointerdown', (e) => {
-    e.preventDefault()
-    // One look finger at a time; extra fingers are ignored
-    if (lookId !== null) return
     lookId = e.pointerId
     lookLastX = e.clientX
     lookLastY = e.clientY
-    lookPad.setPointerCapture(e.pointerId)
+    lookPad.setPointerCapture(lookId)
   })
-  lookPad.addEventListener('pointermove', (e) => {
+  lookPad.addEventListener('pointermove', e => {
     if (lookId !== e.pointerId) return
-    e.preventDefault()
     lookDeltaX += e.clientX - lookLastX
     lookDeltaY += e.clientY - lookLastY
     lookLastX = e.clientX
     lookLastY = e.clientY
   })
-  const endLook = (e: PointerEvent) => {
-    if (lookId === e.pointerId) lookId = null
+  for (const type of ['pointerup', 'pointercancel', 'lostpointercapture'] as const) {
+    stick.addEventListener(type, e => { if (moveId === e.pointerId) releaseMove() })
+    lookPad.addEventListener(type, e => { if (lookId === e.pointerId) lookId = null })
   }
-  lookPad.addEventListener('pointerup', endLook)
-  lookPad.addEventListener('pointercancel', endLook)
 
-  const riseButton = actions.querySelector<HTMLButtonElement>('[data-act="rise"]')!
-  const diveButton = actions.querySelector<HTMLButtonElement>('[data-act="dive"]')!
-  let mode = ''
+  // Browsers can omit click for a second thumb while the first is walking.
+  let stanceId: number | null = null
+  stance.addEventListener('pointerdown', e => {
+    if (stanceId !== null || e.button !== 0) return
+    stanceId = e.pointerId
+    stance.setPointerCapture(stanceId)
+  })
+  stance.addEventListener('pointerup', e => {
+    if (stanceId !== e.pointerId) return
+    stanceId = null
+    const r = stance.getBoundingClientRect()
+    if (e.clientX >= r.left && e.clientX <= r.right && e.clientY >= r.top && e.clientY <= r.bottom) toggleStance()
+  })
+  stance.addEventListener('lostpointercapture', e => { if (stanceId === e.pointerId) stanceId = null })
+  stance.addEventListener('click', e => { if (e.detail === 0) toggleStance() })
 
   function reset() {
-    resetStick(move)
-    rise = dive = false
-    lookId = null
+    releaseMove()
+    rise.release()
+    dive.release()
+    stanceId = lookId = null
     lookDeltaX = lookDeltaY = 0
-    riseButton.classList.remove('active')
-    diveButton.classList.remove('active')
   }
-
-  // A released finger can be lost when a browser backgrounds or rotates.
   window.addEventListener('blur', reset)
+  window.addEventListener('orientationchange', reset)
   document.addEventListener('visibilitychange', () => { if (document.hidden) reset() })
-  move.root.addEventListener('lostpointercapture', () => resetStick(move))
-  lookPad.addEventListener('lostpointercapture', () => { lookId = null })
 
-  function setMode(next: 'glide' | 'walk' | 'swim') {
-    if (mode === next) return
+  function setMode(next: Mode, crouched: boolean) {
+    if (mode === next && low === crouched) return
     mode = next
-    rise = dive = false
-    riseButton.classList.remove('active')
-    diveButton.classList.remove('active')
-    move.root.querySelector('.stick-label')!.textContent = next === 'glide' ? 'STEER' : next.toUpperCase()
-    riseButton.hidden = next === 'walk'
-    diveButton.hidden = next !== 'swim'
-    riseButton.setAttribute('aria-label', next === 'glide' ? 'Flare for a soft landing' : 'Swim up')
-    riseButton.querySelector('small')!.textContent = next === 'glide' ? 'FLARE' : 'RISE'
+    low = crouched
+    rise.release()
+    dive.release()
+    stanceId = null
+    wrap.dataset.mode = mode
+    label.textContent = mode === 'glide' ? 'Steer' : mode === 'swim' ? 'Swim' : low ? 'Sneak' : 'Walk'
+    stance.hidden = mode !== 'walk'
+    stance.classList.toggle('low', low)
+    stance.querySelector('small')!.textContent = low ? 'Stand' : 'Crouch'
+    riseButton.hidden = mode === 'walk'
+    diveButton.hidden = mode !== 'swim'
+    riseButton.setAttribute('aria-label', mode === 'glide' ? 'Flare for a soft landing' : 'Swim up')
+    riseButton.querySelector('small')!.textContent = mode === 'glide' ? 'Flare' : 'Rise'
   }
 
-  /** Merge touch into input (call before keyboard merge). */
   function apply(input: InputState) {
-    input.moveStrafe = move.dx / move.radius
-    input.moveForward = -move.dy / move.radius
-    input.lookDeltaX = lookDeltaX
-    input.lookDeltaY = lookDeltaY
-    lookDeltaX = 0
-    lookDeltaY = 0
-    input.rise = rise
-    input.dive = dive
+    input.moveStrafe = strafe
+    input.moveForward = forward
+    // Horizontal turns need more travel than looking up or down. Use summed
+    // CSS pixels, independent of display density and rendering frame rate.
+    input.lookDeltaX = lookDeltaX * 1.68 * speed / 100
+    input.lookDeltaY = lookDeltaY * 1.08 * speed / 100
+    lookDeltaX = lookDeltaY = 0
+    input.rise = rise.held
+    input.dive = dive.held
   }
 
   function setVisible(on: boolean) {
@@ -207,5 +205,10 @@ export function createTouchControls(parent: HTMLElement) {
     document.body.classList.toggle('touch-ui', on)
   }
 
-  return { apply, setVisible, setMode, root: wrap }
+  function setLookSpeed(percent: number) {
+    speed = percent
+    try { localStorage.setItem(LOOK_KEY, String(speed)) } catch { /* Session only. */ }
+  }
+
+  return { apply, setVisible, setMode, reset, setLookSpeed, get lookSpeed() { return speed }, root: wrap }
 }

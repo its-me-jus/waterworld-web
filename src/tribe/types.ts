@@ -107,6 +107,8 @@ export type TribeWeather = Pick<Climate, 'dayPhase' | 'daylight' | 'storm' | 'ti
 /** Where an islander is and what they are doing, for the HUD and the brain. */
 export interface NpcInfo {
   id: NpcId
+  /** Quiet work that a traveller can watch before choosing to interact. */
+  routine?: 'fishing' | 'gathering' | 'hearth' | 'guard'
   position: THREE.Vector3
   distance: number
   pose: NpcPose
@@ -141,6 +143,7 @@ export interface Interactable {
 export interface IslandLike {
   centre: THREE.Vector3
   heightAt: (x: number, z: number) => number
+  meshHeightAt?: (x: number, z: number) => number
   shore: THREE.Vector3[]
   pools: THREE.Vector3[]
 }
