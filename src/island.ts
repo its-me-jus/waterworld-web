@@ -5,6 +5,8 @@ import { mergeGeometries, mergeVertices } from 'three/addons/utils/BufferGeometr
 import { bakePlant, createFoliage, plantTint, type PlantBake } from './foliage'
 import { barkTexture, barkUv, fernTexture, leafAtlas, leafCards, openUnderside, palmBarkTexture, shrinkCore } from './leaftex'
 import { DETAIL_LAYER } from './quality'
+import { rainforestTree } from './rainforest'
+import { createForestLight } from './forest-light'
 import { skyFill } from './skyfill'
 import { fbm, noise2 } from './waves'
 
@@ -804,24 +806,6 @@ function jungleCrown(seed: number, detail = 1, lumpDetail = detail) {
     parts.push(leafMass(radius, lumpDetail, seed * 5 + i + 2, centre, crown, sideShape, 0.39))
   }
   return mergeGeometries(parts, false) as THREE.BufferGeometry
-}
-
-/** A hanging vine — a drooping strip of quads down a rock face or trunk. */
-function vine(seed: number) {
-  const rand = (n: number) => fbm(seed * 6.3 + n * 2.9, seed * 3.7 - n * 1.4)
-  const len = 1.6 + rand(1) * 2.8
-  const geo = new THREE.PlaneGeometry(0.22 + rand(2) * 0.2, len, 1, 4)
-  const pos = geo.attributes.position
-  for (let i = 0; i < pos.count; i++) {
-    const t = (pos.getY(i) + len / 2) / len // 0 bottom → 1 top
-    // Droop outward as it hangs, slight S-curve
-    pos.setZ(i, pos.getZ(i) + (1 - t) * (1 - t) * (0.3 + rand(3) * 0.5))
-    pos.setX(i, pos.getX(i) + Math.sin(t * 4 + rand(4) * 6) * 0.12)
-  }
-  geo.translate(0, -len / 2, 0) // hang from the anchor point
-  geo.rotateY(rand(5) * Math.PI * 2)
-  geo.computeVertexNormals()
-  return geo
 }
 
 /** A bleached dead trunk — a snag that sells "this island has weather". */
@@ -2032,6 +2016,7 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
   const grassParts: THREE.BufferGeometry[] = []
   const deadParts: THREE.BufferGeometry[] = []
   const vineParts: THREE.BufferGeometry[] = []
+  const rootParts: THREE.BufferGeometry[] = []
   const pathParts: THREE.BufferGeometry[] = []
   const fernParts: THREE.BufferGeometry[] = []
   const fallenParts: THREE.BufferGeometry[] = []
@@ -2059,7 +2044,6 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
   // open, where the old count was spread under the trees as well
   const grassWanted = low ? 5000 : 16000
   const deadWanted = low ? 18 : 40
-  const vineWanted = low ? 160 : 360
   const pathWanted = low ? 32 : 60
   const fernWanted = low ? 240 : 760
   const fallenWanted = low ? 16 : 36
@@ -2120,7 +2104,6 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     scrub: { spread: 0.95, sway: 1, flutter: 0.3, rootShade: 0.3, underShade: 0.22, accent: 0.22 },
     bloom: { spread: 0.25, sway: 1, flutter: 0.5 },
     coral: { spread: 0.35, sway: 0 },
-    vine: { spread: 0.75, sway: 0, flutter: 1, hang: true },
     shell: { spread: 0.7, sway: 0 },
     dead: { spread: 0.55, sway: 1, rootShade: 0.18 },
     rock: { spread: 0.4, sway: 0 },
@@ -2935,22 +2918,6 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     plant(deadParts, deadTree(i + 700), i + 700, SPECIES.dead, lx, h, lz, 0.1)
   }
 
-  // Vines — hang off steeper faces in the green band, and off the broadleaf
-  // trunks, so the rock reads draped rather than bare
-  for (let i = 0; i < 2000 && vineParts.length < vineWanted; i++) {
-    const angle = i * 2.341
-    const radius = 60 + ((i * 23) % 260)
-    const lx = Math.cos(angle) * radius
-    const lz = Math.sin(angle) * radius
-    const h = surface(lx, lz)
-    if (h > 100 || !inland(lx, lz, h, 1.2)) continue
-    const slope = Math.abs(surface(lx + 4, lz) - h) + Math.abs(surface(lx, lz + 4) - h)
-    // Want a face with pitch — cliffs and scarps, not flat ground
-    if (slope < 2.4 || slope > 18) continue
-    const anchor = h + 1.2 + fbm(i, 3.3) * 2.8
-    plant(vineParts, vine(i + 900), i + 900, SPECIES.vine, lx, anchor, lz, 0)
-  }
-
   /** Where the path stones went, so the closed forest leaves the way open. */
   const pathPoints: [number, number][] = []
   // A worn path from the landing beach up toward the interior — flat stones
@@ -3036,6 +3003,21 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     roof.push({ x, z, r: radius, y: underside, top: peak + place.elements[13] })
   }
 
+  // Let a few mature trees carry the close detail. Concentrate it around the
+  // inland forest walk, and on the scattered giants that rise above the roof.
+  function dressTree(trunk: THREE.CylinderGeometry, seed: number, x: number, z: number) {
+    const grove = (x + 120) ** 2 + (z - 80) ** 2 < 23 ** 2
+    if (!grove && trunk.parameters.radiusBottom < 0.95 && scatter(seed, 80) > (low ? 0.014 : 0.019)) return
+    const detail = rainforestTree(trunk, salt => scatter(seed, salt), heightOnMesh, grove)
+    // Keep the two halves in the same culling cell even on a boundary.
+    detail.wood.userData.at = [x, z]
+    rootParts.push(detail.wood)
+    if (detail.vines) {
+      detail.vines.userData.at = [x, z]
+      vineParts.push(detail.vines)
+    }
+  }
+
   // —— closed forest ——————————————————————————————————————————
   // The roof over the slopes: crowns on a jittered grid wherever forestCover
   // allows, close enough that neighbours overlap. Trunks are bare open
@@ -3117,6 +3099,7 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
         barkUv(trunk, bole, 2)
         trunk.translate(0, bole / 2, 0)
         jungleTrunks.push(bakeFor(trunk, seed, SPECIES.broadTrunk).applyMatrix4(place))
+        dressTree(trunk, seed, lx, lz)
         planted++
       }
     }
@@ -3176,6 +3159,7 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
       barkUv(trunk, bole, 3)
       trunk.translate(0, bole / 2, 0)
       jungleTrunks.push(bakeFor(trunk, seed, SPECIES.broadTrunk).applyMatrix4(place))
+      dressTree(trunk, seed, lx, lz)
     }
 
     // Tall coconut palms rise through the broadleaf roof. Height varies
@@ -3321,6 +3305,22 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
   const bark = barkTexture()
   const palmBark = palmBarkTexture()
   if (!low) foliage.setCanopy(canopyMap(roof), opts.x, opts.z, CANOPY_EXTENT)
+
+  // Small openings over the two approaches to the forest walk, then the
+  // larger treefall gaps elsewhere in the interior. Coordinates are local.
+  const openings: THREE.Vector4[] = []
+  function opening(x: number, z: number, width: number, height = 7) {
+    openings.push(new THREE.Vector4(x, heightOnMesh(x, z) + height, z, width))
+  }
+  opening(-126.4, 67.6, 1.65)
+  opening(-124.9, 67.4, 0.62)
+  opening(-133.1, 59.3, 1.8, 9.3)
+  opening(-131.6, 59.6, 0.78, 9.1)
+  for (let x = -260; x <= 260; x += 11) for (let z = -260; z <= 260; z += 11) {
+    if (roofGap(x, z) < 0.4 || forestCover(x, z) < 0.8 || heightOnMesh(x, z) < 12) continue
+    opening(x, z, 1.6 + scatter(x, z) * 1.6)
+  }
+  const forestLight = createForestLight(group, openings)
   const layers: {
     parts: THREE.BufferGeometry[]
     color: number
@@ -3472,6 +3472,7 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     // temperate trunk — and in this much shade it needs the wood fill or every
     // bole is a black post
     { parts: jungleTrunks, color: 0xbcb398, roughness: 0.8, wind: BROAD_WIND, noCast: true, fill: woodFill, range: 300, wholeIsland: true, map: bark, underRoof: true },
+    { parts: rootParts, color: 0xbcb398, roughness: 0.8, wind: BROAD_WIND, noCast: true, fill: woodFill, range: 55, map: bark, underRoof: true },
     {
       parts: grassParts,
       range: 330,
@@ -3541,10 +3542,11 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     },
     {
       parts: vineParts,
-      range: 380,
-      color: 0x4d7530,
-      roughness: 0.9,
-      wind: 0.22,
+      range: 45,
+      noCast: true,
+      color: 0x78ad42,
+      roughness: 0.73,
+      wind: BROAD_WIND,
       translucency: 0.7,
       throughColor: '#c6de70',
       doubleSided: true,
@@ -3590,7 +3592,7 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
   function cells(parts: THREE.BufferGeometry[]) {
     let tris = 0
     for (const part of parts) tris += trisOf(part)
-    if (tris < CELL_MIN_TRIS) return [parts]
+    if (tris < CELL_MIN_TRIS && parts !== rootParts && parts !== vineParts) return [parts]
     const byCell = new Map<number, THREE.BufferGeometry[]>()
     for (const part of parts) {
       // A crown's near, far and leaf versions carry the spot they were planted
@@ -3608,14 +3610,14 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
   const layerNames = new Map<THREE.BufferGeometry[], string>(
     Object.entries({
       trunks, leaves, nuts, broadTrunks, broadCanopy, broadLeaves, jungleCanopy, jungleLeaves, jungleFar,
-      jungleTrunks, grassParts, fernParts, scrubParts, scrubLeaves, bloomParts, vineParts,
+      jungleTrunks, grassParts, fernParts, scrubParts, scrubLeaves, bloomParts, vineParts, rootParts,
       shellParts, rocks, boulderParts, wood, fallenParts, deadParts, coralParts, pathParts,
     }).map(([name, parts]) => [parts, name]),
   )
 
   /** Too small to show in a reflection or tint the ambient light: left out of the sky probe. */
   const groundDetail = new Set([
-    'nuts', 'grassParts', 'fernParts', 'scrubParts', 'scrubLeaves', 'bloomParts', 'vineParts',
+    'nuts', 'grassParts', 'fernParts', 'scrubParts', 'scrubLeaves', 'bloomParts', 'vineParts', 'rootParts',
     'shellParts', 'wood', 'fallenParts', 'deadParts', 'coralParts', 'pathParts',
   ])
 
@@ -4143,6 +4145,7 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
     // abyss wall on the wreck approach — keep the terrain once you're diving it.
     const range = Math.hypot(camera.position.x - centre.x, camera.position.z - centre.z)
     group.visible = !underwater || range < 540
+    forestLight.update(!underwater && range < 335 && camera.position.y > 1)
     if (range < 385 && Math.abs(camera.position.y) < 18) foliage.updateWash(camera.position, time)
 
     // Drop the undergrowth once it's too far away to resolve. Measured from
@@ -4362,6 +4365,7 @@ export function createIsland(scene: THREE.Scene, opts: IslandOptions): Island {
   ) {
     foliage.update(time, wind, WIND_HEADING, cloudShadow, tide)
     foliage.setSun(sunDir, sunColor)
+    forestLight.setSun(time, sunDir, sunColor, cloudShadow)
   }
 
   return {

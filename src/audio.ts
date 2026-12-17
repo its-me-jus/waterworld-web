@@ -12,7 +12,7 @@
  */
 
 import { isLowPowerDevice } from './input'
-import { createMovementFoley, crossedPhase } from './foley'
+import { createMovementFoley, crossedPhase, plantedFoot } from './foley'
 
 const damp = (current: number, target: number, lambda: number, dt: number) =>
   current + (target - current) * (1 - Math.exp(-lambda * dt))
@@ -923,15 +923,15 @@ export function createOceanAudio() {
 
     // Two contacts per stride; transition/airborne frames cannot plant a foot.
     if (ready && lastMode === 'walk' && walking && frame.grounded !== false && moving > 0.15 && speed > 0.3 && footCool <= 0) {
-      const right = crossedPhase(lastStroke, stroke, 0)
-      const left = crossedPhase(lastStroke, stroke, 0.5)
-      if (right || left) {
+      const side = plantedFoot(lastStroke, stroke)
+      if (side) {
         const intensity = clamp01(0.3 + speed / 5) * (0.88 + Math.random() * 0.12)
-        const side = right ? 1 : -1
-        if (ground !== 'water') movement?.play(ground, intensity, side)
-        // Wet sand is a compact footfall. Splash only with water above the foot.
-        if ((frame.waterDepth ?? 0) > 0.045) {
-          movement?.play('wade', intensity * clamp01((frame.waterDepth ?? 0) * 1.8), side)
+        // Keep wet sand distinct. As the water reaches the knee, soften the
+        // ground contact and let the slower, fuller splash take over.
+        const wadeMix = clamp01(((frame.waterDepth ?? 0) - 0.045) / 0.5)
+        if (ground !== 'water') movement?.play(ground, intensity * (1 - 0.66 * wadeMix), side)
+        if (wadeMix > 0) {
+          movement?.play('wade', intensity * 0.8 * Math.sqrt(wadeMix), side, submersion, wadeMix)
         }
         footCool = 0.18
       }
