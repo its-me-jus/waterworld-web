@@ -33,7 +33,8 @@ export type FoliageRig = {
   setHazeScale: (k: number) => void
   /**
    * The forest roof seen from above, for the `underRoof` layers: r is how
-   * closed the roof is, g the height of its underside in metres. `x`/`z` is
+   * closed the roof is, g the height of its underside in metres. The blue
+   * and alpha channels hold close and broad treetop heights. `x`/`z` is
    * the world centre of the map, `extent` its half-width in metres.
    */
   setCanopy: (map: THREE.Texture, x: number, z: number, extent: number) => void
@@ -95,6 +96,8 @@ export type FoliageParams = THREE.MeshStandardMaterialParameters & {
    * Desktop only; a phone keeps the shade painted into the ground.
    */
   underRoof?: boolean
+  /** Soft shadows from taller neighbours, sampled only on canopy surfaces. */
+  crownShade?: boolean
   /**
    * Let a crown's solid core drop out where it is seen close and from below.
    * The core is there to give a crown mass from the sea and from above. From
@@ -404,6 +407,32 @@ const canopyShadeBody = /* glsl */ `
 `
 
 /**
+ * The roof itself never casts into the scene's depth map. Trace a short ray
+ * towards the sun against its height field instead. The first sample picks
+ * out the immediate neighbour; the second catches a taller tree uphill.
+ * A wider height field estimates how much sky reaches down into each gap.
+ */
+const crownShadeBody = /* glsl */ `
+  {
+    vec2 uvRoof = (vGroundPos.xz - uCanopyXf.xy) * uCanopyXf.z;
+    vec3 rayRoof = normalize(uCanopySun);
+    vec2 stepRoof = rayRoof.xz * uCanopyXf.z;
+    float heightRoof = vGroundPos.y;
+    float hollow = texture2D(uCanopy, uvRoof).a * 255.0 - heightRoof;
+    float nextTree = texture2D(uCanopy, uvRoof + stepRoof * 5.0).b * 255.0 - heightRoof - rayRoof.y * 5.0;
+    float uphill = texture2D(uCanopy, uvRoof + stepRoof * 13.0).b * 255.0 - heightRoof - rayRoof.y * 13.0;
+    float occ = smoothstep(0.0, 6.0, hollow);
+    float blocked = max(smoothstep(-0.5, 2.2, nextTree), 0.85 * smoothstep(-0.8, 4.0, uphill));
+    float direct = 1.0 - 0.73 * blocked;
+    reflectedLight.directDiffuse *= direct;
+    reflectedLight.directSpecular *= direct;
+    reflectedLight.indirectDiffuse *= mix(vec3(1.0), vec3(0.49, 0.63, 0.78), occ);
+    reflectedLight.indirectSpecular *= 1.0 - 0.7 * occ;
+    totalEmissiveRadiance *= 1.0 - 0.52 * occ;
+  }
+`
+
+/**
  * Leaf-cluster relief for a canopy. A broadleaf crown is five or six smooth
  * lumps, and the light slides over each one like a polished egg. Tilting the
  * normal by two octaves of world-space noise — clusters a hand or two across —
@@ -583,10 +612,10 @@ const beachRampBody = /* glsl */ `
       // Lagoon sand stays pale a few metres down — coral sand is near white,
       // and it is what makes the water over it turquoise rather than teal
       vec3 sand = mix(${glslColor('#4f6458')}, ${glslColor('#cbbb95')}, smoothstep(-12.0, -3.0, ys));
-      sand = mix(sand, ${glslColor('#b89468')}, smoothstep(-1.2, -0.3, ys));
+      sand = mix(sand, ${glslColor('#c8a779')}, smoothstep(-1.2, -0.3, ys));
       float wetBand = smoothstep(-1.1, 0.2, ys) * (1.0 - smoothstep(0.5, 2.6, ys));
       sand = mix(sand, ${glslColor('#b0a082')}, wetBand * (0.28 + sandGrit * 0.18));
-      sand = mix(sand, ${glslColor('#f2e2b4')}, smoothstep(1.0, 5.2, ys));
+      sand = mix(sand, ${glslColor('#fff0ca')}, smoothstep(0.85, 3.9, ys));
       // vSandW is interpolated between corners, so a triangle with one low
       // corner on a steep wall smears pale sand up the rock as a wedge. A
       // beach does not exist far above the tide: cut it by the pixel's height.
@@ -700,6 +729,12 @@ const groundColorBody = /* glsl */ `
       // neutral albedo under it came out navy
       vec3 hue = mix(vec3(1.0, 1.0, 1.0), vec3(1.16, 1.07, 0.9), weathered * 0.8);
       vec3 rockC = diffuseColor.rgb * hue * tone;
+      // Exposed ridges catch a warmer light than the wet flutes. Keep
+      // the joints broad enough to hold together during the whole glide.
+      float ridge = smoothstep(82.0, 161.0, vGroundPos.y);
+      float seam = gNoise(vec2(along * .135 + mid * .46, vGroundPos.y * .035 + macro));
+      rockC *= mix(vec3(1.), mix(vec3(.79,.85,.90), vec3(1.95,1.76,1.46),
+                    smoothstep(.24,.78,seam)), ridge);
       // Moss collects on the benches and in the wet seams, never on a clean face
       float seep = smoothstep(0.64, 0.84, gNoise(vec2(along * 0.3 + 4.0, vGroundPos.y * 0.09)));
       rockC = mix(rockC, vec3(0.05, 0.085, 0.02) * (0.8 + prism * 0.5), seep * (1.0 - streak) * 0.4);
@@ -882,6 +917,7 @@ export function createFoliage(haze: THREE.Color, opts: { lowPower?: boolean } = 
       leafBump = 0,
       transmit = 0,
       underRoof = false,
+      crownShade = false,
       openBelow = false,
       ...rest
     } = params
@@ -890,6 +926,7 @@ export function createFoliage(haze: THREE.Color, opts: { lowPower?: boolean } = 
     if (rest.emissive !== undefined) skyFill(mat)
     if (shadowedBleed) mat.defines = { ...mat.defines, SHADOWED_BLEED: '' }
     const roofShade = underRoof && !opts.lowPower
+    const treetopShade = crownShade && !opts.lowPower
     if (roofShade) mat.defines = { ...mat.defines, CANOPY_SHADE: '' }
     if (openBelow) mat.defines = { ...mat.defines, OPEN_BELOW: '' }
     // The two closest octaves of ground colour are the finest detail in the
@@ -901,7 +938,7 @@ export function createFoliage(haze: THREE.Color, opts: { lowPower?: boolean } = 
     // handed the same program whichever compiled first. Name what actually
     // changes the shader.
     const cards = !!rest.map && (rest.alphaTest ?? 0) > 0
-    const programKey = `foliage:${wind > 0}:${translucency > 0}:${ground}:${leafBump > 0}:${cards}:${stone}:${roofShade}:${openBelow}`
+    const programKey = `foliage:${wind > 0}:${translucency > 0}:${ground}:${leafBump > 0}:${cards}:${stone}:${roofShade}:${treetopShade}:${crownShade}:${openBelow}`
     mat.customProgramCacheKey = () => programKey
     const uShapedFill = { value: shapedFill ? 1 : 0 }
     if ((ground || stone) && !uDetail.value) uDetail.value = groundDetail()
@@ -961,7 +998,7 @@ export function createFoliage(haze: THREE.Color, opts: { lowPower?: boolean } = 
       shader.uniforms.uCloudDrift = uCloudDrift
       shader.uniforms.uCloudShadow = uCloudShadow
       shader.uniforms.uShapedFill = uShapedFill
-      if (roofShade) {
+      if (roofShade || treetopShade) {
         shader.uniforms.uCanopy = uCanopy
         shader.uniforms.uCanopyXf = uCanopyXf
         shader.uniforms.uCanopySun = uSunDir
@@ -982,12 +1019,12 @@ export function createFoliage(haze: THREE.Color, opts: { lowPower?: boolean } = 
         ${ground ? groundWetPars : ''}
         ${ground || stone ? detailPars : ''}
         ${stone ? 'varying vec3 vStoneN;' : ''}
-        ${roofShade ? canopyShadePars : ''}
+        ${roofShade || treetopShade ? canopyShadePars : ''}
         ${cards ? 'uniform float uCardTexels;' : ''}
         ${ground ? 'varying float vGroundUp;\n        varying float vSandW;' : ''}
         ${shader.fragmentShader}
       `
-        .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>\n${cloudShadowBody}${roofShade ? canopyShadeBody : ''}`)
+        .replace('#include <lights_fragment_end>', `#include <lights_fragment_end>\n${cloudShadowBody}${roofShade ? canopyShadeBody : ''}${treetopShade ? crownShadeBody : ''}`)
         .replace('#include <clipping_planes_fragment>', `#include <clipping_planes_fragment>\n${openBelow ? openBelowBody : ''}`)
         .replace(
           '#include <emissivemap_fragment>',
@@ -998,6 +1035,17 @@ export function createFoliage(haze: THREE.Color, opts: { lowPower?: boolean } = 
         )
 
       if (ground || stone) shader.uniforms.uDetail = uDetail
+      if (crownShade) {
+        // Break the distant crown meshes into sprays of lighter new growth
+        // and darker gaps. A consistent world scale hides the detail swap.
+        shader.fragmentShader = shader.fragmentShader.replace('#include <color_fragment>', `#include <color_fragment>
+          vec2 canopyPos = vGroundPos.xz + vec2(.46, -.27) * vGroundPos.y;
+          float stand = gNoise(canopyPos * .048);
+          float spray = gNoise(canopyPos * .51);
+          float growth = smoothstep(.30,.71,stand * .63 + spray * .37);
+          diffuseColor.rgb *= mix(vec3(.56,.77,.88),vec3(1.41,1.16,.75),growth)
+                            * (.66 + spray * .72);`)
+      }
       if (stone) {
         // The fill would light the pits as brightly as the crowns between
         // them, so it takes the same grain

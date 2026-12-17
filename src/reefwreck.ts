@@ -247,7 +247,7 @@ function canvasTexture(draw: (g: CanvasRenderingContext2D, s: number) => void, s
 /** One riveted iron plate; tiled over the hull it gives seams, rivet lines and rust streaks. */
 function plateTexture() {
   return canvasTexture((g, s) => {
-    g.fillStyle = '#d9d9d9'
+    g.fillStyle = '#eeeeea'
     g.fillRect(0, 0, s, s)
     // Plate-to-plate tone, so the tiling shows as individual strakes
     for (let i = 0; i < 4; i++) {
@@ -263,6 +263,18 @@ function plateTexture() {
       grad.addColorStop(1, 'rgba(70,40,25,0)')
       g.fillStyle = grad
       g.fillRect(x, y, 2 + rnd(i * 1.7) * 5, s)
+    }
+    // Scabbed paint, concentrated under the riveted seams. Same atlas on
+    // both budgets, with fine rust bleeding into the distant mip levels.
+    for (let i = 0; i < 90; i++) {
+      const x = s * rnd(i + 119)
+      const y = (i % 2) * s / 2 + rnd(i + 7) ** 3 * s * 0.43
+      const w = 1 + rnd(i + 42) ** 3 * 10
+      for (let j = 0; j < 7; j++) {
+        const seed = 7 * i + j
+        g.fillStyle = j < 3 ? 'rgba(90,33,11,.25)' : 'rgba(218,96,33,.4)'
+        g.fillRect(x + rnd(seed) * w, y + rnd(seed + 13) * w * 2, w * 0.36, 1 + rnd(seed + 17) * w)
+      }
     }
     // Seams
     g.fillStyle = 'rgba(40,35,32,0.7)'
@@ -306,14 +318,14 @@ function deckTexture() {
 
 // —— small parts ——————————————————————————————————————————————
 
-function slackLine(from: THREE.Vector3, to: THREE.Vector3, sag: number, radius: number, segs = 14) {
+function slackLine(from: THREE.Vector3, to: THREE.Vector3, sag: number, radius: number, segs = 7) {
   const mid = from.clone().lerp(to, 0.5)
   mid.y -= sag
   const q1 = from.clone().lerp(mid, 0.5)
   q1.y -= sag * 0.35
   const q3 = mid.clone().lerp(to, 0.5)
   q3.y -= sag * 0.35
-  return new THREE.TubeGeometry(new THREE.CatmullRomCurve3([from, q1, mid, q3, to]), segs, radius, 4, false)
+  return new THREE.TubeGeometry(new THREE.CatmullRomCurve3([from, q1, mid, q3, to]), segs, radius, 3, false)
 }
 
 /** Cylinder between two points. */
@@ -466,16 +478,28 @@ export function createReefWreck(scene: THREE.Scene, opts: ReefWreckOptions) {
   const plate = plateTexture()
   const planks = deckTexture()
   // (registered as sky fill, so the hull does not go on glowing after dark)
-  const lit = (extra: THREE.MeshStandardMaterialParameters) =>
-    skyFill(new THREE.MeshStandardMaterial({ vertexColors: true, ...extra }))
+  // The beach sees the shaded side. Bounce light off the painted surface,
+  // preserving both the bright enamel and the darkness of broken windows.
+  const lit = (extra: THREE.MeshStandardMaterialParameters) => {
+    const material = skyFill(new THREE.MeshStandardMaterial({
+      vertexColors: true, emissive: 0x839db2, emissiveIntensity: 0.76, ...extra,
+    }))
+    material.onBeforeCompile = shader => {
+      shader.fragmentShader = shader.fragmentShader.replace(
+        '#include <emissivemap_fragment>',
+        'totalEmissiveRadiance *= diffuseColor.rgb;',
+      )
+    }
+    material.customProgramCacheKey = () => 'coaster-paint'
+    return material
+  }
   const mat = {
     // Skylight stand-in on every lit part: out here the air hemisphere is lit
     // by a near-black sea, so shade would crush to a silhouette
-    steel: lit({ map: plate, roughness: 0.84, metalness: 0.2, side: THREE.DoubleSide, emissive: 0x4a423b, emissiveIntensity: 0.8 }),
-    deck: lit({ map: planks, roughness: 0.95, side: THREE.DoubleSide, emissive: 0x453f35, emissiveIntensity: 0.7 }),
-    fit: lit({ roughness: 0.86, metalness: 0.12, side: THREE.DoubleSide, emissive: 0x403a31, emissiveIntensity: 0.7 }),
-    soft: lit({ roughness: 0.92, side: THREE.DoubleSide, emissive: 0x3a4036, emissiveIntensity: 0.5 }),
-    reef: lit({ roughness: 1, emissive: 0x3a362c, emissiveIntensity: 0.55 }),
+    steel: lit({ map: plate, roughness: 0.84, metalness: 0.12, side: THREE.DoubleSide }),
+    deck: lit({ map: planks, roughness: 0.95, side: THREE.DoubleSide }),
+    soft: lit({ roughness: 0.92, side: THREE.DoubleSide }),
+    reef: lit({ roughness: 1, emissiveIntensity: 0.36 }),
     barnacle: new THREE.MeshStandardMaterial({ color: 0xcfc6b2, roughness: 0.98 }),
     wood: new THREE.MeshStandardMaterial({ color: 0x846a49, roughness: 0.94 }),
     iron: skyFill(new THREE.MeshStandardMaterial({ color: 0x5a5048, roughness: 0.65, metalness: 0.5, emissive: 0x171a1d, emissiveIntensity: 0.55 })),
@@ -521,7 +545,7 @@ export function createReefWreck(scene: THREE.Scene, opts: ReefWreckOptions) {
     NU,
     NV,
     (u, v, out) => hullPoint(u, v, out, 1.0),
-    (p, _u, v) => [p.z / 4, v * 5],
+    (p) => [p.z / 4, (p.y + 0.2) * 0.59],
     (u, v) => !torn(u, v),
     bendEdge,
     false,
@@ -529,15 +553,19 @@ export function createReefWreck(scene: THREE.Scene, opts: ReefWreckOptions) {
   // Transom: close the stern with a flat plate
   const transom = (() => {
     const rim: THREE.Vector3[] = []
-    for (let j = 0; j <= 16; j++) rim.push(hullPoint(0, -1 + (2 * j) / 16, new THREE.Vector3()))
+    for (let j = 0; j <= NV; j++) rim.push(hullPoint(0, -1 + (2 * j) / NV, new THREE.Vector3()))
     const verts: number[] = []
     const centre = new THREE.Vector3(0, sheer(0) - 1.5, rim[0].z)
-    for (let j = 0; j < 16; j++) {
-      for (const q of [centre, rim[j + 1], rim[j]]) verts.push(q.x, q.y, q.z)
+    // Include the closing edge along the deck. The old fan omitted it,
+    // leaving a broad triangular hole when viewed from the beach.
+    for (let j = 0; j < rim.length; j++) {
+      for (const q of [centre, rim[(j + 1) % rim.length], rim[j]]) verts.push(q.x, q.y, q.z)
     }
+    const uv: number[] = []
+    for (let i = 0; i < verts.length; i += 3) uv.push(verts[i] / 4 + 0.5, (verts[i + 1] + 0.2) * 0.59)
     const g = new THREE.BufferGeometry()
     g.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3))
-    g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array((verts.length / 3) * 2), 2))
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2))
     g.computeVertexNormals()
     return g
   })()
@@ -555,7 +583,7 @@ export function createReefWreck(scene: THREE.Scene, opts: ReefWreckOptions) {
           out.x *= 0.97
         }
       },
-      (p) => [p.z / 4, p.y * 1.4],
+      (p) => [p.z / 4, (p.y + 0.2) * 0.59],
       (u) => {
         const wob = (fbm(u * 25 + side * 3, 1) - 0.5) * 0.05
         return u < BREAK_A + wob || u > BREAK_B + wob
@@ -567,30 +595,30 @@ export function createReefWreck(scene: THREE.Scene, opts: ReefWreckOptions) {
   }
 
   // —— colouring: rust above the water, weed and crust at it and below ——
-  const cPaint = new THREE.Color('#524f49')
-  const cPaintAlt = new THREE.Color('#67605a')
-  const cTop = new THREE.Color('#8c5233')
-  const cTopAlt = new THREE.Color('#b0713f')
-  const cBleach = new THREE.Color('#a39682')
-  const cLead = new THREE.Color('#8a3d2c')
+  const cPaint = new THREE.Color('#1a3a44')
+  const cPaintAlt = new THREE.Color('#507d7f')
+  const cTop = new THREE.Color('#a14a27')
+  const cTopAlt = new THREE.Color('#da853d')
+  const cBleach = new THREE.Color('#d6c298')
+  const cLead = new THREE.Color('#993416')
   const cWeed = new THREE.Color('#6b8a3c')
   const cUnder = new THREE.Color('#7e8a56')
   const cCrust = new THREE.Color('#b0ab92')
   const tmpW = new THREE.Vector3()
-  const hullPaint = (p: THREE.Vector3, n: THREE.Vector3, out: THREE.Color) => {
+  const hullPaint = (p: THREE.Vector3, _n: THREE.Vector3, out: THREE.Color) => {
     const wy = tmpW.copy(p).applyMatrix4(ship.matrix).y
     const mott = fbm(p.z * 0.35 + 3, p.x * 0.45 + p.y * 0.55)
     const fine = fbm(p.z * 1.6 + 9, p.y * 1.4 - p.x)
-    // Black paint gone to rust in big patches, worst where the spray reaches
+    // Peeling marine enamel with bare rust where the spray reaches
     out.copy(cPaint).lerp(cPaintAlt, smooth(mott, 0.35, 0.7))
-    const rust = smooth(fbm(p.z * 0.42 + 1.3, p.y * 0.65 + p.x * 0.3 + 4), 0.44, 0.64)
+    const rust = smooth(fbm(p.z * 0.64 + 1.3, p.y * 0.42 + p.x * 0.3 + 4), 0.51, 0.69)
     const lowRust = 1 - smooth(wy, 0.5, 3)
     out.lerp(cTop, clamp(rust * 0.85 + lowRust * 0.35, 0, 1))
     out.lerp(cTopAlt, rust * smooth(fine, 0.5, 0.78) * 0.7)
     out.lerp(cBleach, smooth(fine, 0.66, 0.82) * 0.4 * smooth(wy, 0.5, 2))
     // Underbody and boot-topping: exposed bottom is red lead, then weed
-    const bottom = smooth(-n.y, 0.15, 0.6)
-    out.lerp(cLead, bottom * smooth(wy, -1.2, 0.2) * 0.85)
+    const bottom = 1 - smooth(p.y + fine * 0.18, -1.95, -1.56)
+    out.lerp(cLead, bottom * smooth(wy, -1.2, 0.2) * (0.8 + 0.15 * mott))
     const splash = 1 - clamp(Math.abs(wy + 0.05) / 0.85, 0, 1)
     out.lerp(cWeed, splash * (0.45 + fine * 0.5))
     const wet = 1 - smooth(wy, -0.6, 0.15)
@@ -603,8 +631,6 @@ export function createReefWreck(scene: THREE.Scene, opts: ReefWreckOptions) {
   for (const g of bulwarks) colorize(g, hullPaint)
 
   const steelParts = [plain(skin), plain(transom), ...bulwarks.map((g) => plain(g))]
-  const steelMesh = new THREE.Mesh(merge(steelParts), mat.steel)
-  ship.add(steelMesh)
 
   // —— deck ——
   const deckGeo = grid(
@@ -680,18 +706,21 @@ export function createReefWreck(scene: THREE.Scene, opts: ReefWreckOptions) {
 
   // —— fittings: cabin, funnel, mast, winch, hatch, davits ——
   const fit: THREE.BufferGeometry[] = [...boneParts]
-  const cream = '#b8ad94'
-  const creamAlt = '#8d8470'
-  const rustRed = '#7f4733'
-  const rustAlt = '#a1613e'
-  const darkGlass = '#141b1e'
+  const cream = '#faebbe'
+  const creamAlt = '#b48b5f'
+  const rustRed = '#76331c'
+  const rustAlt = '#bd6937'
+  const darkGlass = '#0e2228'
+  const teal = '#19515a'
+  const fadedTeal = '#5a817a'
   const wood = '#7a6648'
   const woodAlt = '#5a4a35'
   const dk = (z: number) => deckAt(z)
   const box = (w: number, h: number, d: number, x: number, y: number, z: number, base: string, alt: string, segs = 2, rot?: [number, number, number]) => {
     const m = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(...(rot ?? [0, 0, 0])))
     m.setPosition(x, y, z)
-    fit.push(paint(plain(new THREE.BoxGeometry(w, h, d, segs, segs, segs), m), base, alt, 0.9, 0.2))
+    const n = low ? Math.max(1, segs - 1) : segs
+    fit.push(paint(plain(new THREE.BoxGeometry(w, h, d, n, n, n), m), base, alt, 0.9, 0.2))
   }
   const glass = (w: number, h: number, d: number, x: number, y: number, z: number) => {
     const g = plain(new THREE.BoxGeometry(w, h, d), new THREE.Matrix4().makeTranslation(x, y, z))
@@ -699,20 +728,97 @@ export function createReefWreck(scene: THREE.Scene, opts: ReefWreckOptions) {
     fit.push(g)
   }
 
+  // The name board is long gone, but the cream rubbing strake still
+  // describes the sheer. Follow the plating's station spacing exactly.
+  const rail = (a: THREE.Vector3, b: THREE.Vector3, r: number, base = cream, alt = rustAlt) => {
+    const d = b.clone().sub(a)
+    const g = new THREE.CylinderGeometry(r, r, d.length(), low ? 3 : 4, 1, true)
+    g.applyQuaternion(new THREE.Quaternion().setFromUnitVectors(UP, d.normalize()))
+    g.translate((a.x + b.x) / 2, (a.y + b.y) / 2, (a.z + b.z) / 2)
+    fit.push(paint(plain(g), base, alt))
+  }
+  for (const side of [-1, 1]) {
+    const trim = grid(NU, 1, (u, v, p) => {
+      hullPoint(u, side, p)
+      p.x += side * 0.025
+      p.y += 0.12 + v * 0.15
+    }, (p, _u, v) => [p.z / 4, 0.65 + v * 0.09], u => u < BREAK_A - 0.01 || u > BREAK_B + 0.02)
+    fit.push(paint(plain(trim), cream, rustAlt, 1.1, 0.3))
+  }
+  box(3.39, 0.73, 0.1, 0, dk(-15) + 0.34, -15, teal, fadedTeal, 1)
+  box(3.43, 0.29, 0.05, 0, dk(-15) + 0.12, -15.06, cream, creamAlt, 2)
+  // Open scuttles in the transom and the aft quarters. Tangent to the steel.
+  const scuttle = (p: THREE.Vector3, n: THREE.Vector3) => {
+    const rot = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 0, 1), n)
+    const m = new THREE.Matrix4().makeRotationFromQuaternion(rot).setPosition(p.addScaledVector(n, 0.05))
+    const segs = low ? 6 : 10
+    fit.push(paint(plain(new THREE.RingGeometry(0.18, 0.245, segs), m), '#d8ad68', rustAlt))
+    fit.push(paint(plain(new THREE.CircleGeometry(0.18, segs), m), '#090f10', darkGlass))
+  }
+  for (const side of [-1, 1]) {
+    scuttle(new THREE.Vector3(side * 0.78, -0.18, -15), new THREE.Vector3(0, 0, -1))
+    for (const u of low ? [0.25, 0.35, 0.45] : [0.25, 0.31, 0.37, 0.43, 0.49]) {
+      scuttle(hullPoint(u, side * 0.83, new THREE.Vector3()), hullNormal(u, side * 0.83, new THREE.Vector3()))
+    }
+  }
+  // A section of the stern rail sags towards the missing lifeboat.
+  const sternLeft = new THREE.Vector3(-1.66, dk(-15) + 1.42, -15)
+  const sternRight = new THREE.Vector3(1.66, dk(-15) + 1.42, -15)
+  rail(sternLeft, sternRight, 0.047)
+  rail(sternLeft.clone().setY(1.1), sternRight.clone().setY(1.1), 0.052)
+  for (const side of [-1, 1]) {
+    let prev = side < 0 ? sternLeft : sternRight
+    for (const u of [0, 0.055, 0.1, 0.16]) {
+      const foot = hullPoint(u, side, new THREE.Vector3())
+      foot.y += 0.57
+      const head = foot.clone().add(new THREE.Vector3(-side * 0.04, 0.85 - 0.58 * smooth(u, 0.09, 0.16), 0))
+      rail(foot, head, 0.042, teal, rustRed)
+      if (u) rail(prev, head, 0.042)
+      prev = head
+    }
+  }
+
   // Accommodation block and wheelhouse
   const bz = -1.7
   const by = dk(bz) + 0.1
   box(5.2, 2.6, 4.2, 0, by + 1.3, bz, cream, creamAlt, 3)
-  box(5.5, 0.14, 4.5, 0, by + 2.67, bz, rustRed, rustAlt, 3) // roof
+  box(5.85, 0.18, 4.65, 0, by + 2.65, bz, teal, rustRed)
+  box(5.28, 0.69, 4.27, 0, by + 0.32, bz, fadedTeal, rustRed)
   for (const sx of [-1, 1]) {
     for (const wz of [-2.9, -1.7, -0.5]) glass(0.1, 0.6, 0.72, sx * 2.62, by + 1.6, wz)
   }
-  glass(0.1, 1.5, 0.9, 0, by + 0.8, bz - 2.12) // the aft door, stood open on nothing
+  glass(0.9, 1.89, 0.1, 0, by + 0.95, bz - 2.12)
+  glass(0.86, 1.98, 0.1, 1.31, by + 1.03, bz + 2.12)
+  box(0.91, 2.02, 0.07, 1.91, by + 1.02, 0.84, teal, rustAlt, 2, [0, -1.21, 0])
   box(4.0, 1.9, 2.6, 0, by + 2.74 + 0.95, -1.5, cream, creamAlt, 3) // wheelhouse
-  for (const sx of [-1, 1]) for (const wz of [-2.3, -1.1]) glass(0.1, 0.62, 0.78, sx * 2.02, by + 3.9, wz)
-  for (const wx of [-1.2, 0, 1.2]) glass(0.8, 0.62, 0.1, wx, by + 3.9, -0.2)
-  box(4.2, 0.1, 1.2, 0, by + 4.7, -0.6, rustRed, rustAlt, 2) // roof boards, front half only
-  box(0.14, 0.14, 2.6, 1.3, by + 4.66, -2.0, woodAlt, wood, 1) // the rafter the rest hung from
+  for (const sx of [-1, 1]) {
+    for (const wz of [-2.08, -0.91]) glass(0.1, 0.83, 1.04, sx * 2.02, by + 4, wz)
+    for (const wx of [-1.22, 0, 1.22]) glass(1.06, 0.83, 0.1, wx, by + 4, -1.5 + sx * 1.3)
+    box(0.2, 0.11, 3.85, sx * 2.65, by + 2.49, bz, rustRed, rustAlt, 1)
+    box(0.26, 0.09, 3.76, sx * 2.62, by + 1.96, bz, teal, rustAlt, 1)
+    // Cantilevered bridge wings with broken safety rails
+    const ledge = sx * 2.83
+    let last: THREE.Vector3 | undefined
+    for (const z of [-2.9, -1.48, 0.05]) {
+      const foot = new THREE.Vector3(ledge, by + 2.7, z)
+      const tip = new THREE.Vector3(ledge, by + (z < -2 && sx === near ? 3.05 : 3.57), z)
+      rail(foot, tip, 0.036, rustRed, rustAlt)
+      if (last) rail(last, tip, 0.039)
+      last = tip
+    }
+  }
+  box(4.18, 0.13, 2.78, 0, by + 3.51, -1.5, teal, rustAlt, 1)
+  box(4.65, 0.17, 3.26, 0, by + 4.69, -1.5, teal, rustRed)
+  box(4.78, 0.08, 3.36, 0, by + 4.79, -1.5, cream, creamAlt, 1)
+  // A sun-bleached cork life ring still lashed to the rail.
+  const ring = new THREE.TorusGeometry(0.36, 0.092, low ? 4 : 6, 16)
+  const ringFit = plain(ring)
+  colorize(ringFit, (p, _n, out) => {
+    const tape = Math.abs(Math.sin(2 * Math.atan2(p.y, p.x))) < 0.4
+    out.set(tape ? '#f6deac' : '#d95426')
+  })
+  ringFit.rotateY(near * Math.PI / 2).translate(near * 2.96, by + 3.27, -0.64)
+  fit.push(ringFit)
   // Ladder up the front of the block
   for (const lx of [-0.2, 0.2]) fit.push(paint(plain(new THREE.BoxGeometry(0.05, 2.4, 0.05), new THREE.Matrix4().makeTranslation(lx - 1.2, by + 1.2, 0.5)), '#4f4338', '#6a5a46'))
   for (let i = 0; i < 6; i++) fit.push(paint(plain(new THREE.BoxGeometry(0.46, 0.04, 0.04), new THREE.Matrix4().makeTranslation(-1.2, by + 0.35 + i * 0.38, 0.5)), '#4f4338', '#6a5a46'))
@@ -720,7 +826,7 @@ export function createReefWreck(scene: THREE.Scene, opts: ReefWreckOptions) {
   // Engine casing and the funnel
   const cz = -6.1
   box(3.5, 1.3, 3.2, 0, dk(cz) + 0.65, cz, rustRed, rustAlt, 3)
-  const funnelGeo = new THREE.CylinderGeometry(0.95, 1.08, 5.4, low ? 12 : 18, 5, true)
+  const funnelGeo = new THREE.CylinderGeometry(0.95, 1.08, 5.4, low ? 12 : 18, 8, true)
   {
     const pos = funnelGeo.attributes.position
     for (let i = 0; i < pos.count; i++) {
@@ -738,19 +844,21 @@ export function createReefWreck(scene: THREE.Scene, opts: ReefWreckOptions) {
   {
     const m = new THREE.Matrix4().makeRotationX(-0.11).setPosition(0, dk(cz) + 1.3 + 2.7, cz)
     const g = plain(funnelGeo, m)
-    const c1 = new THREE.Color('#a05c3a')
-    const c2 = new THREE.Color('#6f3d2b')
-    const soot = new THREE.Color('#2f2b28')
+    const c1 = new THREE.Color('#ed6324')
+    const c2 = new THREE.Color('#903317')
+    const soot = new THREE.Color('#17282c')
+    const band = new THREE.Color('#f6d398')
     colorize(g, (p, _n, out) => {
       const rel = p.y - (dk(cz) + 1.3)
       const m1 = fbm(p.x * 0.9 + 2, p.y * 0.6)
       out.copy(c1).lerp(c2, smooth(m1, 0.4, 0.7))
-      out.lerp(soot, smooth(rel, 4.0, 4.7))
+      out.lerp(band, (1 - smooth(Math.abs(rel - 3.04), 0.41, 0.59)) * (1 - m1 * 0.44))
+      out.lerp(soot, smooth(rel, 3.57, 3.99))
       out.multiplyScalar(0.8 + fbm(p.y * 1.7, p.x * 1.4) * 0.4)
     })
     fit.push(g)
-    // Steam pipe and whistle
-    fit.push(paint(plain(new THREE.CylinderGeometry(0.07, 0.07, 1.6, 6), new THREE.Matrix4().makeTranslation(0.0, dk(cz) + 1.3 + 3.6, cz - 1.15)), '#6a4f35', '#8a6a40'))
+    // Steam pipe with its gooseneck broken off above the collar
+    rail(new THREE.Vector3(0, dk(cz) + 1.24, cz - 0.94), new THREE.Vector3(0, dk(cz) + 6.75, cz - 1.68), 0.092, rustRed, creamAlt)
   }
   // Funnel stays — one gone slack
   const funnelTop = new THREE.Vector3(0, dk(cz) + 1.3 + 4.6, cz - 0.4)
@@ -798,23 +906,36 @@ export function createReefWreck(scene: THREE.Scene, opts: ReefWreckOptions) {
     const side = -near
     const hb = station(dz / L + 0.5).halfBeam
     const base = new THREE.Vector3(side * (hb - 0.25), dk(dz) + 0.5, dz)
-    const arc = new THREE.TorusGeometry(1.5, 0.06, 5, 12, Math.PI * 0.55)
-    arc.rotateZ(side > 0 ? Math.PI * 0.5 - Math.PI * 0.55 : Math.PI * 0.5)
-    arc.translate(base.x - side * 1.5 * 0, base.y + 0.1, base.z)
-    fit.push(paint(plain(arc), '#4f4338', '#6a5a46'))
+    const arc = new THREE.TorusGeometry(1.5, 0.073, 4, 8, Math.PI * 0.5)
+    arc.rotateZ(side > 0 ? Math.PI * 0.5 : 0)
+    arc.translate(base.x + side * 1.5, base.y, base.z)
+    fit.push(paint(plain(arc), creamAlt, rustAlt))
     addRope(slackLine(new THREE.Vector3(base.x + side * 1.45, base.y + 1.45, base.z), new THREE.Vector3(base.x + side * 1.35, base.y - 1.3, base.z), 0.1, 0.02), true)
   }
 
   // —— foremast: snapped, with its yard down and the rigging tangled ——
   const mastBase = new THREE.Vector3(0.1, dk(10.4) + 0.05, 10.4)
   const mastTop = new THREE.Vector3(-0.35 * near, mastBase.y + 6.3, 10.2)
+  // Raked signal mast and radio stays, outlined against the sky from the
+  // beach. The slack aft lead still hangs on the high davit.
+  const truck = new THREE.Vector3(-0.08, by + 8.39, -2.06)
+  rail(new THREE.Vector3(0, by + 4.76, -1.4), truck, 0.1, teal, creamAlt)
+  rail(new THREE.Vector3(-1.68, by + 7.42, -1.88), new THREE.Vector3(1.54, by + 7.42, -1.88), 0.064)
+  for (const s of [-1, 1]) {
+    const end = new THREE.Vector3(s * 1.52, by + 7.42, -1.88)
+    addRope(slackLine(truck, end, 0.04, 0.028, 3), true)
+    addRope(slackLine(end, new THREE.Vector3(s * 1.92, by + 4.8, -2.74), s === near ? 0.51 : 0.06, 0.023, 4), true)
+  }
+  addRope(slackLine(truck, mastTop, 1.52, 0.036, 9), true)
+  const aftStay = new THREE.Vector3(-near * (station(-11.6 / L + 0.5).halfBeam - 0.25), dk(-11.6) + 0.5, -11.6)
+  addRope(slackLine(truck, aftStay, 0.91, 0.035, 8), true)
   fit.push(paint(plain(between(mastBase, mastTop, 0.26, 0.17, 9)), '#8d7655', '#6f5b40', 1.1, 0.2))
   for (let i = 0; i < 5; i++) {
     const m = new THREE.Matrix4().makeRotationFromEuler(new THREE.Euler(Math.sin(i * 2.1) * 0.35, 0, Math.cos(i * 1.7) * 0.35))
     m.setPosition(mastTop.x + Math.cos(i * 1.7) * 0.09, mastTop.y + 0.18 + i * 0.03, mastTop.z + Math.sin(i * 1.7) * 0.09)
     fit.push(paint(plain(new THREE.ConeGeometry(0.06, 0.55 + i * 0.15, 4), m), '#a38a64', '#7e6a4c'))
   }
-  box(1.5, 0.1, 0.14, mastBase.x, mastBase.y + 4.9, 10.3, '#6a5740', '#8d7655', 1) // crosstrees
+  box(3.1, 0.13, 0.16, mastBase.x, mastBase.y + 4.9, 10.3, '#6a5740', '#8d7655', 1) // crosstrees
   // The yard, snapped off and hanging by its lifts into the lagoon
   const yardA = new THREE.Vector3(mastTop.x, mastTop.y - 0.4, mastTop.z + 0.2)
   const sea = toGroup(near * 5.8, 0, 8.5)
@@ -849,45 +970,48 @@ export function createReefWreck(scene: THREE.Scene, opts: ReefWreckOptions) {
     fit.push(chain)
   }
 
-  const fitMesh = new THREE.Mesh(merge([...fit, ...stayLines]), mat.fit)
-  ship.add(fitMesh)
+  // Reuse the streaked steel atlas on the bridge and stack, and submit
+  // hull and fittings together. Thin wires sample a single neutral spot.
+  for (const g of stayLines) {
+    const uv = g.attributes.uv
+    for (let i = 0; i < uv.count; i++) uv.setXY(i, 0.42, 0.44)
+  }
+  ship.add(new THREE.Mesh(merge([...steelParts, ...fit, ...stayLines]), mat.steel))
 
-  // —— sail rag draped over the broken yard ——
-  const sailW = 3.0
-  const sailH = 3.6
-  const sailGeo = new THREE.PlaneGeometry(sailW, sailH, low ? 4 : 7, low ? 5 : 8)
-  {
-    const pos = sailGeo.attributes.position
-    for (let i = 0; i < pos.count; i++) {
-      const x = pos.getX(i)
-      const y = pos.getY(i)
-      const t = 0.5 - y / sailH
-      const rag = (fbm(x * 1.3 + 11, y * 1.1 + 4) - 0.5) * 1.4
-      pos.setX(i, x * (1 - t * 0.2) + rag * t * 0.5)
-      pos.setY(i, y + rag * t * t * 1.2)
-    }
-    sailGeo.translate(0, -sailH / 2, 0)
-    sailGeo.computeVertexNormals()
-  }
+  // Both scraps share a draw. UV carries freedom to move and ripple phase.
+  // Pin the canvas along the fallen spar, with gravity in the listed frame.
+  const gravity = new THREE.Vector3(0, -1, 0).applyQuaternion(ship.quaternion.clone().invert())
+  const breeze = new THREE.Vector3(-near, 0, -0.76).projectOnPlane(gravity).normalize()
+  const across = breeze.clone().cross(gravity)
+  const cloth = grid(low ? 8 : 14, low ? 4 : 7, (u, v, p) => {
+    const t = 0.5 + 0.5 * v
+    const hem = 0.8 + 2.65 * (1 - u) + 0.75 * rnd(u * 73)
+    p.copy(yardA).lerp(yardB, 0.18 + 0.54 * u)
+    p.addScaledVector(gravity, hem * t)
+    p.addScaledVector(breeze, (0.53 + 0.22 * Math.sin(19 * u)) * t)
+    p.addScaledVector(across, 0.22 * Math.sin(26 * u) * t)
+  }, (_p, u, v) => [0.5 + 0.5 * v, 5 * u - v], (u, v) =>
+    !((v > 0.18 && Math.abs(u - 0.33) < 0.055) || (v > -0.11 && Math.abs(u - 0.78) < 0.045)))
+  paint(cloth, '#efe4c0', '#987446', 0.95, 0.31)
+  const hoist = new THREE.Vector3(0, by + 4.76, -1.4)
+  const pennant = grid(low ? 5 : 9, 4, (u, v, p) => {
+    p.copy(truck).lerp(hoist, 0.02 + 0.114 * (1 + v * (1 - 0.22 * u)))
+    p.addScaledVector(breeze, u * 2.83 - 0.78 * (1 - Math.abs(v)) * u ** 4)
+    p.addScaledVector(gravity, 0.42 * u)
+    p.addScaledVector(across, Math.sin(u * 7.4) * 0.27 * u)
+  }, (_p, u, v) => [u, -u * 6 + v * 0.3], () => true)
+  paint(pennant, '#f43e16', '#a9240d', 1.6)
+  const sailGeo = merge([cloth, pennant])
+  ship.add(new THREE.Mesh(sailGeo, mat.soft))
   const sailRest = Float32Array.from(sailGeo.attributes.position.array)
-  colorize(sailGeo, (p, _n, out) => {
-    out.set('#c2b79e').lerp(new THREE.Color('#8a7f68'), smooth(fbm(p.x * 0.8, p.y * 0.8 + 3), 0.4, 0.7))
-  })
-  const sailMesh = new THREE.Mesh(sailGeo, mat.soft)
-  {
-    const hang = yardB.clone().lerp(yardA, 0.55)
-    sailMesh.position.copy(hang)
-    // Hangs by gravity: its own upright frame, across the ship
-    sailMesh.quaternion.copy(new THREE.Quaternion().setFromRotationMatrix(ship.matrix).invert())
-    sailMesh.rotateY(yaw + 0.5)
-  }
-  ship.add(sailMesh)
   const sailPos = sailGeo.attributes.position
+  const ripples = sailGeo.attributes.uv
 
   // —— fouling: barnacle crust and hanging weed ——
   const barnacleN = low ? 90 : 260
   {
-    const cone = new THREE.ConeGeometry(1, 1, 5)
+    // Bases are buried in the steel. Leave them open to pay for the rails.
+    const cone = new THREE.ConeGeometry(1, 1, low ? 4 : 5, 1, true)
     cone.translate(0, 0.45, 0)
     const bm = new THREE.InstancedMesh(cone, mat.barnacle, barnacleN)
     const pos = new THREE.Vector3()
@@ -1146,12 +1270,13 @@ export function createReefWreck(scene: THREE.Scene, opts: ReefWreckOptions) {
     }
     if (camera.position.distanceToSquared(centre) > 120 * 120) return
     for (let i = 0; i < sailPos.count; i++) {
-      const bx = sailRest[i * 3]
-      const by2 = sailRest[i * 3 + 1]
-      const slack = clamp(-by2 / sailH, 0, 1)
-      const flap = Math.sin(time * 1.7 + bx * 0.85 + by2 * 0.5) * 0.35 + Math.sin(time * 2.9 + bx * 1.8) * 0.12
-      sailPos.setX(i, bx + flap * slack * 0.1)
-      sailPos.setZ(i, flap * slack)
+      const phase = ripples.getY(i)
+      const flap = ripples.getX(i) * (0.29 * Math.sin(time * 2.7 + phase) + 0.11 * Math.sin(time * 4.7 + 2.1 * phase))
+      sailPos.setXYZ(
+        i, sailRest[i * 3] + across.x * flap,
+        sailRest[i * 3 + 1] + across.y * flap,
+        sailRest[i * 3 + 2] + across.z * flap,
+      )
     }
     sailPos.needsUpdate = true
     sailGeo.computeVertexNormals()
