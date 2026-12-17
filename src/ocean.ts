@@ -1,5 +1,7 @@
 import * as THREE from 'three'
-import { WAVES, WAVE_COUNT, chopScale } from './waves'
+import { WAVES, WAVE_COUNT, chopScale } from './waves.ts'
+
+const STEP_LIMIT = 4
 
 // One seamless sheet of fractal noise. RG stores the slopes for wind chop,
 // B the height and A the small ripples. Mips integrate out waves smaller
@@ -187,6 +189,9 @@ uniform vec3 uHorizonColor;
 uniform vec4 uCavePool;
 uniform float uUnderwater;
 uniform float uRain;
+uniform int uStepCount;
+uniform vec4 uSteps[${STEP_LIMIT}];   // impact xz, seconds since contact, strength
+uniform vec4 uStepDir[${STEP_LIMIT}]; // travel xz, foot side, depth at contact
 uniform float uTime;
 uniform float uChopScale;
 uniform float uHalfExtent;
@@ -424,6 +429,69 @@ void main() {
     }
   }
 
+  // The level over the real sea floor controls transparency and swash. The
+  // floor texture clips at -20 m, so a deep sample must have no sand tint.
+  float depthW = waterDepth(vWorldPos);
+  float hasBed = step(0.001, uSeabedRange.y);
+  float nearBeach = 1.0 - smoothstep(18.0, 62.0, dist);
+  if (nearBeach > 0.0 && depthW < 2.0 && hasBed > 0.0) {
+    depthW += tidalCorrection(seaPos) * nearBeach * (1.0 - smoothstep(1., 2., depthW));
+  }
+
+  // Reuse the swash texture for the tiny eddies at a footfall.
+  vec2 outward = normalize(seaPos - uShelf.xy + vec2(0.0001));
+  vec4 churn = texture2D(uWind, (seaPos + vec2(-0.20, 0.27) * uTime) / 68.0);
+  vec2 filmUV = seaPos + wind * .26 + outward * (uTime * .23 + churn.b * .36);
+  vec4 bubbles = texture2D(uWind, filmUV / 2.9);
+
+  // A planted foot displaces a pair of crests. Bend the reflection itself so
+  // a wave crossing the ripple carries it, and dry sand cuts it off cleanly.
+  float stepFoam = 0.0, stirredSand = 0.0, trough = 0.0, wetTrack = 0.0;
+  if (uStepCount > 0 && dist < 9.0 && depthW > 0.02 && hasBed > 0.0) {
+    float wet = smoothstep(0.02, 0.14, depthW) * (1.0 - smoothstep(7.0, 9.0, dist));
+    vec2 wakeSlope = vec2(0.0);
+    for (int i = 0; i < ${STEP_LIMIT}; ++i) {
+      if (i >= uStepCount) break;
+      vec4 hit = uSteps[i];
+      vec4 dir = uStepDir[i];
+      float age = hit.z;
+      vec2 delta = seaPos - hit.xy;
+      // The bow of the displaced water travels ahead of the planted foot.
+      float submerged = smoothstep(0.7, 1.4, dir.w);
+      float radius = (0.12 + age * (2.22 - 0.43 * age)) * (1.0 - 0.22 * submerged);
+      vec2 rel = delta - dir.xy * ((0.38 + 0.28 * submerged) * age);
+      if (dot(rel, rel) > (radius + 0.29) * (radius + 0.29)) continue;
+      float r = max(length(rel), 0.001);
+      vec2 radial = rel / r;
+      float front = dot(radial, dir.xy);
+      float outsideFoot = dot(radial, vec2(-dir.y, dir.x)) * dir.z;
+      float arc = clamp(0.56 + 0.39 * front + 0.23 * outsideFoot, 0.14, 1.0);
+      float energy = hit.w * wet * (1.0 - smoothstep(0.05, 1.55, age));
+      float reach = r - radius + (bubbles.b - 0.5) * (0.09 + 0.06 * age);
+      // In ankle-deep water a brief broken film connects the splash to the
+      // receding tide. Without it the clear-edge fade leaves spray over sand.
+      wetTrack = max(wetTrack, energy * (1.0 - smoothstep(0.21, 0.85, age))
+        * (1.0 - smoothstep(-0.14, 0.48, reach)) * (0.57 + 0.7 * bubbles.b));
+      float width = (0.040 + 0.043 * age) * (1.0 - 0.24 * submerged);
+      vec2 d = vec2(reach, reach + 0.13 + 0.08 * age) / width;
+      vec2 rim = 1.0 - smoothstep(vec2(0.0), vec2(1.35), abs(d));
+      float crest = dot(rim, vec2(1.0, 0.47));
+      wakeSlope += radial * dot(d * rim, vec2(1.2, 0.63)) * energy * arc;
+      // A darker hollow parts existing swash immediately behind the white lip.
+      float hollow = 1.0 - smoothstep(0.0, width * 1.8, abs(reach + width * 1.48));
+      trough += energy * arc * hollow * (0.85 + 0.55 * bubbles.b);
+      stepFoam += energy * arc * crest * (0.26 + 0.89 * smoothstep(0.29, 0.64, bubbles.a));
+
+      // Delayed, softer sand plume, stretched along the sole. Deep water hides it.
+      vec2 sole = vec2(dot(delta, dir.xy), dot(delta, vec2(-dir.y, dir.x)));
+      sole -= vec2(age * 0.22, dir.z * age * 0.11) + (bubbles.rg - 0.5) * 0.22;
+      sole /= vec2(0.34, 0.14) + 0.33 * age;
+      stirredSand += energy * smoothstep(0.0, 0.16, age) * (1.0 - smoothstep(0.38, 1.1, dir.w))
+        * (1.0 - smoothstep(0.0, 1.0, dot(sole, sole))) * smoothstep(0.20, 0.65, bubbles.b);
+    }
+    N = normalize(N + vec3(wakeSlope.x, 0.0, wakeSlope.y));
+  }
+
   vec3 R = reflect(-V, N);
   R.y = max(R.y, 0.015); // never sample below the horizon
   vec3 sky = textureCube(uEnvMap, R).rgb;
@@ -449,14 +517,6 @@ void main() {
   body *= mix(vec3(0.94, 0.84, 0.97), vec3(0.59, 0.54, 0.83), high);
   body *= 0.715 + 0.42 * macro + 0.17 * drift.a;
 
-  // The level over the real sea floor controls transparency and swash. The
-  // floor texture clips at -20 m, so a deep sample must have no sand tint.
-  float depthW = waterDepth(vWorldPos);
-  float hasBed = step(0.001, uSeabedRange.y);
-  float nearBeach = 1.0 - smoothstep(18.0, 62.0, dist);
-  if (nearBeach > 0.0 && depthW < 2.0 && hasBed > 0.0) {
-    depthW += tidalCorrection(seaPos) * nearBeach * (1.0 - smoothstep(1., 2., depthW));
-  }
   float shelf = 0.0;
   if (uShelf.w > uShelf.z) {
     shelf = 1.0 - smoothstep(uShelf.z, uShelf.w, distance(seaPos, uShelf.xy));
@@ -469,7 +529,6 @@ void main() {
   vec4 heads = texture2D(uWind, mat2(0.89, 0.46, -0.46, 0.89) * (seaPos + bend) / vec2(193.0, 110.0));
   float grains = texture2D(uWind, (seaPos - bend * 0.38) / 42.0).b;
   float relief = 0.48 * bank.b + 0.32 * heads.b + 0.13 * grains + 0.07 * heads.a;
-  vec2 outward = normalize(seaPos - uShelf.xy + vec2(0.0001));
   // The steep seaward wall separates the crest from the shallow beach. A
   // lookup on either side also lets fingers extend past the regular lip.
   vec3 offset = vec3(outward.x, 0.0, outward.y);
@@ -541,7 +600,6 @@ void main() {
   // Wind combs the foam into broken streaks. The same filtering as the
   // normal keeps the foam steady in the long aerial shot.
   vec4 froth = texture2D(uWind, (seaPos + vec2(0.36, -0.19) * uTime) / vec2(13.7, 23.0));
-  vec4 churn = texture2D(uWind, (seaPos + vec2(-0.20, 0.27) * uTime) / 68.0);
   float streak = mix(froth.b, churn.b, 0.38);
   float foam = mix(vCrest, smoothstep(0.11, 0.32, -wind.x), high) * smoothstep(0.50, 0.86, streak);
   foam *= smoothstep(0.35, 0.8, facing) * (1.0 - lee);
@@ -573,8 +631,6 @@ void main() {
   surf += hasBed * (0.15 * edge + line * (0.09 + 0.58 * rip) + 0.30 * shallows * wave * rip);
   // The bright edge pushes shoreward more quickly than the lace left
   // in its wake. Two scales of bubbles punch holes in that receding film.
-  vec2 filmUV = seaPos + wind * .26 + outward * (uTime * .23 + churn.b * .36);
-  vec4 bubbles = texture2D(uWind, filmUV / 2.9);
   float reach = depthW - swash + (froth.b - .5) * .23 + (bubbles.b - .5) * .079;
   float feather = .048 + min(.12, fwidth(reach) * .65);
   float lipFoam = 1. - smoothstep(.012, feather + .012, abs(reach));
@@ -589,6 +645,15 @@ void main() {
   color += uSunColor * sparkle * (.15 + .54 * froth.a) * shallow * (1. - storm) * (1. - high);
   surf += .46 * crest * smoothstep(.23,.73,streak) * (1. - .68 * sets);
   surf = clamp(surf * smoothstep(-0.12, 0.035, depthW) + shoreLace * 0.48, 0.0, 0.96);
+  if (uStepCount > 0) {
+    wetTrack *= 1.0 - smoothstep(0.17, 0.47, depthW);
+    stirredSand = min(0.64, stirredSand * 0.74);
+    trough = min(1.0, trough);
+    color = mix(color, vec3(0.04, 0.29, 0.32) * light, 0.58 * wetTrack);
+    color = mix(color, vec3(0.55, 0.42, 0.21) * light, stirredSand);
+    color = mix(color, vec3(0.012, 0.113, 0.135) * light, 0.80 * trough);
+    surf = mix(surf * (1.0 - 0.94 * trough), 1.0, min(0.96, stepFoam));
+  }
   color = mix(color, foamWhite, surf);
 
   // Blend toward the sky near the mesh rim so a finite square doesn't silhouette
@@ -633,6 +698,9 @@ void main() {
   // A wet film where the waves run out on the beach hides the difference
   // between the coastal mesh and the bilinearly interpolated seabed.
   alpha *= 1.0 - nearBeach * hasBed * (1.0 - smoothstep(0.045, 0.22, depthW));
+  if (uStepCount > 0) {
+    alpha = max(alpha, min(0.90, 0.86 * stepFoam + 0.7 * trough + 0.68 * stirredSand + 0.40 * wetTrack));
+  }
   // Radial fade kills the square corners against the horizon
   alpha *= rim;
 
@@ -664,6 +732,9 @@ export function createOcean({ size = 560, segments = 280, detailOctaves = 4 }: O
       uTime: { value: 0 },
       uChopScale: { value: 1 },
       uRain: { value: 0 },
+      uStepCount: { value: 0 },
+      uSteps: { value: Array.from({ length: STEP_LIMIT }, () => new THREE.Vector4()) },
+      uStepDir: { value: Array.from({ length: STEP_LIMIT }, () => new THREE.Vector4()) },
       uAmp: { value: 1 },
       uTide: { value: 0 },
       uShelter: { value: new THREE.Vector4(0, 0, 0, -1) },

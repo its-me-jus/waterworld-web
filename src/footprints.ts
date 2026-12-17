@@ -1,6 +1,6 @@
 import * as THREE from 'three'
 import type { AudioGround } from './audio'
-import { crossedPhase } from './foley'
+import { plantedFoot } from './foley'
 import type { PlayerFrame, PlayerState } from './player'
 import { DETAIL_LAYER } from './quality'
 import { oceanState, sampleOcean } from './waves'
@@ -125,11 +125,10 @@ export function createFootprints(scene: THREE.Scene, heightAt: (x: number, z: nu
     const travel = Math.hypot(player.x - lastX, player.z - lastZ)
     if (available && wasGrounded && travel < 0.65 && view.moving > 0.15 && view.speed > 0.3) {
       distanceSinceStep += travel
-      const right = crossedPhase(lastPhase, view.stroke, 0)
-      const left = crossedPhase(lastPhase, view.stroke, 0.5)
-      if (right || left) {
+      const side = plantedFoot(lastPhase, view.stroke)
+      if (side) {
         // A blocked player can keep cycling their legs at a wall.
-        if (distanceSinceStep > 0.22) plant(player, view, right ? 1 : -1, ground === 'wet-sand')
+        if (distanceSinceStep > 0.22) plant(player, view, side, ground === 'wet-sand')
         distanceSinceStep = 0
       }
     } else {

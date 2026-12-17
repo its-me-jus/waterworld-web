@@ -6,6 +6,7 @@ import { createCaustics } from './caustics'
 import { createClimate, DAY_LENGTH } from './climate'
 import { createCreatures } from './creatures'
 import { createFootprints } from './footprints'
+import { createWading } from './wading'
 import { createIslandLife } from './islandlife'
 import { createPelagicLife } from './pelagic'
 import { createTouchControls } from './controls'
@@ -185,6 +186,7 @@ const island = createIsland(scene, {
 const sceneryReady = Promise.all([addRidge(island, lowPower), addPalms(island, lowPower)])
 
 const footprints = createFootprints(scene, island.sandHeightAt, lowPower)
+const wading = createWading(scene, oceanMat, island.sandHeightAt, lowPower)
 
 // The second wreck: a coaster stranded on the barrier reef beside the landing pass
 const reefWreck = createReefWreck(scene, { heightAt: island.heightAt, lowPower })
@@ -766,7 +768,11 @@ function travelTo(place: Destination) {
     return
   }
   const spots = {
-    forest: { x: 860, z: -600, yaw: -0.6, pitch: 0.14 },
+    // The lighter forest has a different stand of trees. Enter at the
+    // opening between the root fans, facing along the clear aisle.
+    forest: lowPower && !quality().bigScreen
+      ? { x: 856, z: -607, yaw: 0.09, pitch: 0.14 }
+      : { x: 860, z: -599, yaw: -0.30, pitch: 0.09 },
     lagoon: { x: 804, z: -437, yaw: -0.63, pitch: -0.16 },
     wreck: { x: wreck.group.position.x + 14, z: wreck.group.position.z + 16, yaw: 0.72, pitch: -0.3 },
     caves: tidalCaves.entrance,
@@ -882,6 +888,8 @@ if (import.meta.env.DEV) {
       renderer,
       post,
       scene,
+      oceanMat,
+      wading,
       island,
       wreck,
       climate,
@@ -1224,8 +1232,9 @@ function frame() {
     else groundKind = 'rock'
   }
 
-  footprints.update(dt, t, player, view, groundKind, weather.rain,
-    !chute.active && !film.pose && !heistIntro.playing && chamber < 0.1)
+  const allowSteps = !chute.active && !film.pose && !heistIntro.playing && chamber < 0.1
+  footprints.update(dt, t, player, view, groundKind, weather.rain, allowSteps)
+  wading.update(dt, t, player, view, allowSteps && !onPerch)
 
   oceanAudio.update({
     dt,
