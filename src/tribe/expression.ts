@@ -65,7 +65,9 @@ export function createExpression(id: NpcId) {
     if (beat && age >= beat.start) {
       const u = (age - beat.start) / beat.duration
       open = beat.open * Math.sin(Math.PI * u)
-      round = beat.round * Math.sin(Math.PI * u) ** 0.65
+      // At the very end of a beat u can round to just past 1, and a root of less than nothing is not a number:
+      // it stayed in the face, went from there to the whole body, and the islander was gone
+      round = beat.round * Math.max(0, Math.sin(Math.PI * u)) ** 0.65
     }
     const attack = 1 - Math.exp(-31 * dt)
     face.jaw += (Math.max(open, 0.88 * recording) - face.jaw) * attack

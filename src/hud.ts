@@ -6,6 +6,8 @@
  */
 
 const WHISPER_SECONDS = 4.2
+/** A long line (Vince) stays up long enough to read: this many seconds a character. */
+const READING = 0.066
 const WHISPER_QUEUE_MAX = 4
 
 export function createHud(app: HTMLElement) {
@@ -41,7 +43,7 @@ export function createHud(app: HTMLElement) {
       whisperBox.textContent = next
       whisperBox.classList.add('on')
       showing = true
-      timer = WHISPER_SECONDS
+      timer = Math.max(WHISPER_SECONDS, next.length * READING)
     } else if (showing) {
       whisperBox.classList.remove('on')
       showing = false

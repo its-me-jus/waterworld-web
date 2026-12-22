@@ -88,6 +88,16 @@ export interface NpcPerceptionSnapshot {
   heard: boolean
 }
 
+/** Something the player did that whoever is near enough will have an opinion about. */
+export interface WitnessEvent {
+  /** Money went on the camp fire. */
+  kind: 'burn'
+  /** How many times this run, this one included. */
+  count: number
+  x: number
+  z: number
+}
+
 /** The bits of the player the tribe needs each frame. main.ts builds this from its PlayerState. */
 export interface TribePlayerState {
   x: number

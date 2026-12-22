@@ -6,7 +6,20 @@ export const NPC_ACTIONS = ['idle', 'watch', 'warn', 'stalk', 'attack_chase', 's
   'beckon_to_caves', 'beckon_to_elder', 'accept_offer', 'scoff_at_cash', 'guide_escape'] as const
 export const PLAYER_GESTURES = ['empty_hands', 'crouch', 'back_away', 'offer_cash', 'offer_item', 'wave', 'drop_bag'] as const
 export const HELD_ITEMS = ['none', 'cash_bag', 'cash_wad', 'spear', 'salvage_compass', 'salvage_flare', 'radio_battery'] as const
+/** Quiet work a traveller can watch. The tribe sim names it; nothing else may. */
+export const NPC_ROUTINES = ['fishing', 'gathering', 'hearth', 'guard'] as const
+export const SALVAGE = ['salvage_compass', 'salvage_flare', 'radio_battery'] as const
+export const BAG_STATES = ['carried', 'dropped', 'stashed_caves'] as const
+/** What a turn has to tell the player. The words and the facts behind each id are in clues.ts. */
+export const CLUE_IDS = ['leave_compass', 'leave_hands', 'leave_elder', 'leave_ready', 'where_reef',
+  'want_hands', 'want_bright', 'want_offer', 'want_manners', 'elder_hands', 'elder_friend',
+  'money_wet', 'money_smoulder', 'money_hidden', 'compass_lost', 'compass_found', 'flare_lost', 'flare_found',
+  'battery_lost', 'battery_found', 'quiet_caves', 'quiet_post', 'post_read', 'quiet_ready', 'kael', 'self'] as const
 export type NpcId = typeof NPC_IDS[number]
+export type NpcRoutine = typeof NPC_ROUTINES[number]
+export type Salvage = typeof SALVAGE[number]
+export type BagState = typeof BAG_STATES[number]
+export type ClueId = typeof CLUE_IDS[number]
 export type NpcPose = typeof NPC_POSES[number]
 export type NpcAction = typeof NPC_ACTIONS[number]
 export type PlayerGesture = typeof PLAYER_GESTURES[number]
@@ -20,13 +33,13 @@ export type NpcRelationship = {
 }
 export type StoryState = {
   cashAmount: number
-  bagState: 'carried' | 'dropped' | 'stashed_caves'
+  bagState: BagState
   inventory: HeldItem[]
   heldItem: HeldItem
   relationships: Record<NpcId, NpcRelationship>
   gossip: string[]
   flags: {
-    seenSmoke: boolean; foundTotem: boolean; stashedCashInCaves: boolean
+    seenSmoke: boolean; foundTotem: boolean; foundCaves: boolean; stashedCashInCaves: boolean
     metTala: boolean; survivedKael: boolean; metOru: boolean
     salvagedCompass: boolean; salvagedFlare: boolean; salvagedBattery: boolean
     burnedCash: boolean; timesCaptured: number
@@ -43,6 +56,13 @@ export type NpcTurnRequest = {
   talaTranslating: boolean
   talaTrust: number
   trespassing?: boolean
+  /** What the islander can be seen doing. Left out, they have stopped to face the visitor. */
+  routine?: NpcRoutine
+  /** Salvage found so far, whether or not the visitor still has it. */
+  found?: Salvage[]
+  bag?: BagState
+  /** The one thing this turn's reply has to get across. */
+  clue?: ClueId
 }
 export type NpcAiDecision = {
   npcId: NpcId
@@ -93,48 +113,60 @@ const syllables = /^(?:(?:keh|rru|tok|ka|hru|tah|oru|ah|ho|nuh|ha|ru|eh|mm|tuk|s
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === 'object' && !Array.isArray(value)
 }
+/** One tidy line. Too long, it stops at a word, and a quotation the cut left open is closed. */
 function line(value: unknown, max: number) {
-  return typeof value === 'string' ? value.replace(/\s+/g, ' ').trim().slice(0, max) : ''
+  const text = typeof value === 'string' ? value.replace(/\s+/g, ' ').trim() : ''
+  if (text.length <= max) return text
+  let cut = text.slice(0, max - 2)
+  const space = cut.lastIndexOf(' ')
+  if (space > max * 0.6) cut = cut.slice(0, space)
+  cut = cut.replace(/[\s,;:–—-]+$/, '') + '…'
+  return cut.lastIndexOf('“') > cut.lastIndexOf('”') ? cut + '”' : cut
 }
 function member<T extends string>(value: unknown, values: readonly T[]): value is T {
   return typeof value === 'string' && values.includes(value as T)
 }
 function delta(value: unknown) {
-  return typeof value === 'number' && Number.isFinite(value) ? Math.max(-5, Math.min(5, Math.round(value))) : null
+  return typeof value === 'number' && Number.isFinite(value) ? Math.max(-5, Math.min(5, Math.round(value))) : 0
 }
 
-/** Validate both sides of the HTTP boundary. Narration for silent speakers is closed-vocabulary. */
+/** Whether the player has words for this islander on this turn. */
+export function canSpeak(request: Pick<NpcTurnRequest, 'npcId' | 'talaTranslating' | 'talaTrust'>) {
+  return request.npcId === 'tala' || request.npcId === 'oru' && request.talaTranslating && request.talaTrust >= 4
+}
+
+/**
+ * Validate both sides of the HTTP boundary. Narration for silent speakers is closed-vocabulary.
+ * Only what the game cannot do without turns a reply away: who, what they do, and Tala's words.
+ * A bad suggestion is dropped and a missing number is nought, because neither is worth losing a good line for.
+ */
 export function normalizeDecision(value: unknown, request: NpcTurnRequest, source: NpcAiDecision['source']): NpcAiDecision | null {
-  if (!record(value) || value.npcId !== request.npcId || !member(value.pose, NPC_POSES)
-    || !member(value.action, NPC_ACTIONS) || !line(value.caption, 240) || !Array.isArray(value.suggestedChoices)
-    || value.suggestedChoices.length < 2 || value.suggestedChoices.length > 3) return null
-  const trustDelta = delta(value.trustDelta)
-  const suspicionDelta = delta(value.suspicionDelta)
-  if (trustDelta === null || suspicionDelta === null) return null
+  if (!record(value) || value.npcId !== request.npcId || !member(value.pose, NPC_POSES) || !member(value.action, NPC_ACTIONS)) return null
   const { npcId } = request
-  const translating = npcId === 'oru' && request.talaTranslating && request.talaTrust >= 4
+  const utterance = line(value.utterance, 120)
+  const caption = npcId === 'tala' ? line(value.caption, 240) || (utterance && '“' + utterance + '”') : beats[npcId][value.action]
+  if (!caption) return null
+  const speaks = canSpeak(request)
+  const translating = npcId === 'oru' && speaks
   const choices: NpcAiDecision['suggestedChoices'] = []
-  for (const choice of value.suggestedChoices) {
-    if (!record(choice) || !line(choice.label, 32)) return null
-    const gesture = choice.gesture
-    const say = line(choice.say, 160)
-    if (gesture !== undefined && !member(gesture, PLAYER_GESTURES)) return null
-    if (!gesture && !say) return null
-    if (!gesture && !(npcId === 'tala' || translating)) continue
-    choices.push({ label: line(choice.label, 32), ...(member(gesture, PLAYER_GESTURES) ? { gesture } : {}),
-      ...(say && (npcId === 'tala' || translating) ? { say } : {}) })
+  for (const choice of Array.isArray(value.suggestedChoices) ? value.suggestedChoices : []) {
+    if (choices.length === 3) break
+    if (!record(choice) || !line(choice.label, 32)) continue
+    const gesture = member(choice.gesture, PLAYER_GESTURES) ? choice.gesture : undefined
+    // A reply with a label and nothing else is a thing to say, and the label says it
+    const say = speaks ? line(choice.say, 160) || (gesture ? '' : line(choice.label, 160)) : ''
+    if (gesture || say) choices.push({ label: line(choice.label, 32), ...(gesture ? { gesture } : {}), ...(say ? { say } : {}) })
   }
   for (const [label, gesture] of [['Show palms', 'empty_hands'], ['Step back', 'back_away'], ['Kneel', 'crouch']] as const) {
     if (choices.length >= 2) break
     if (!choices.some(choice => choice.gesture === gesture)) choices.push({ label, gesture })
   }
-  const utterance = line(value.utterance, 120)
   const hint = line(value.translationHint, 180)
   const gossip = line(value.gossip, 160)
   const unlockFlag = line(value.unlockFlag, 40)
   return {
-    npcId, action: value.action, pose: value.pose, source, trustDelta, suspicionDelta,
-    caption: npcId === 'tala' ? line(value.caption, 240) : beats[npcId][value.action],
+    npcId, action: value.action, pose: value.pose, source, caption,
+    trustDelta: delta(value.trustDelta), suspicionDelta: delta(value.suspicionDelta),
     suggestedChoices: choices,
     ...(utterance && (npcId === 'tala' || syllables.test(utterance)) ? { utterance } : {}),
     ...(translating && hint ? { translationHint: hint } : {}),

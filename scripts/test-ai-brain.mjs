@@ -25,6 +25,11 @@ function turn(story, npcId, input) {
   return decision
 }
 
+/** Manners, one of each: nobody is won over by the same gesture twice. */
+function befriend(story, npcId, input = {}) {
+  for (const gesture of ['empty_hands', 'crouch', 'back_away', 'wave']) turn(story, npcId, { ...input, gesture })
+}
+
 function checkDecision(decision, npcId, source) {
   assert.equal(decision.npcId, npcId)
   assert.equal(decision.source, source)
@@ -66,7 +71,7 @@ test('Tala explains island etiquette and only a trusted, present Tala can transl
   const guidance = turn(story, 'tala', ask)
   assert.match([guidance.caption, guidance.utterance].join(' '), /palm|spear|stick|iron|hand|leaf|Kael/i)
   assert.equal(story.request('oru', ask).talaTranslating, false)
-  for (let i = 0; i < 5; i++) turn(story, 'tala', { gesture: 'empty_hands' })
+  befriend(story, 'tala')
   const interpreted = story.request('oru', ask)
   assert.equal(interpreted.talaTranslating, true)
   assert.ok(fallbackDecision(interpreted).translationHint?.trim())
@@ -150,8 +155,8 @@ test('Each ending requires its own gameplay conditions and Keep Progress resumes
     const story = fresh()
     assert.equal(story.finish(ending), false)
     if (ending === 'smart_escape') {
-      for (let i = 0; i < 5; i++) turn(story, 'tala', { gesture: 'empty_hands' })
-      for (let i = 0; i < 5; i++) turn(story, 'oru', { gesture: 'crouch', talaPresent: true })
+      befriend(story, 'tala')
+      befriend(story, 'oru', { talaPresent: true })
       story.acquire('salvage_compass')
     } else if (ending === 'stealth_heist') {
       story.discover('foundTotem')
@@ -160,6 +165,8 @@ test('Each ending requires its own gameplay conditions and Keep Progress resumes
     } else {
       story.burnCash()
       assert.equal(story.getState().cashAmount, 2_390_000)
+      assert.ok(!story.availableEndings().includes(ending), 'Wet money only smoulders without the flare')
+      story.acquire('salvage_flare')
     }
     assert.ok(story.availableEndings().includes(ending), `Expected ${ending} to unlock`)
     assert.equal(story.getState().ending, null)
@@ -169,7 +176,9 @@ test('Each ending requires its own gameplay conditions and Keep Progress resumes
     const brain = createNpcBrain(story, async () => new Response(null, { status: 503 }))
     await assert.rejects(brain.turn('kael', { gesture: 'wave' }))
     story.resumeAfterEnding()
-    assert.deepEqual(story.getState(), { ...finished, ending: null })
+    // One wad always survives the fire: there has to be something to leave with next time
+    const kept = ending === 'burn_the_bag' ? { cashAmount: 10_000 } : {}
+    assert.deepEqual(story.getState(), { ...finished, ending: null, ...kept })
     const resumed = await brain.turn('kael', { gesture: 'wave' })
     checkDecision(resumed, 'kael', 'fallback')
     assert.equal(story.getState().relationships.kael.history.at(-1).gesture, 'wave')
@@ -269,6 +278,26 @@ const post = (payload) => new Request(endpoint, {
   body: JSON.stringify(payload),
 })
 
+test('Sloppy but usable model replies are repaired, not refused', () => {
+  const request = fresh().request('tala', { say: 'Hello there' })
+  const good = { npcId: 'tala', pose: 'curious_tilt', action: 'watch', trustDelta: 0, suspicionDelta: 0,
+    caption: 'Tala tilts her head. “Hello also.”', suggestedChoices: [], source: 'cloud' }
+  const fix = extra => normalizeDecision({ ...good, ...extra }, request, 'cloud')
+  // A suggestion with a label and nothing else sank the whole reply before
+  assert.deepEqual(fix({ suggestedChoices: [{ label: 'Ask about the old man' }, { label: 'Kneel', gesture: 'crouch' }] }).suggestedChoices,
+    [{ label: 'Ask about the old man', say: 'Ask about the old man' }, { label: 'Kneel', gesture: 'crouch' }])
+  for (const suggestedChoices of [undefined, [], [null, {}, { label: 'Dance', gesture: 'dance' }, { label: 'Wave', gesture: '' }],
+    Array.from({ length: 6 }, (_, i) => ({ label: 'Ask ' + i, say: 'Where is the compass?' }))]) {
+    checkDecision(fix({ suggestedChoices }), 'tala', 'cloud')
+  }
+  checkDecision(fix({ trustDelta: undefined, suspicionDelta: 'two' }), 'tala', 'cloud')
+  assert.equal(fix({ caption: '', utterance: 'Hello also.' }).caption, '“Hello also.”')
+  assert.equal(fix({ caption: '' }), null)
+  const long = fix({ caption: 'Tala thinks. “' + 'Cargo rule number one is long. '.repeat(20) + '”' }).caption
+  assert.ok(long.length <= 240 && long.endsWith('”'), 'A cut line still closes its quotation')
+  assert.doesNotMatch(long, /\b(?:Carg|numbe|lon)…/)
+})
+
 test('The proxy rejects unsupported methods, malformed requests and oversized payloads', async () => {
   assert.equal((await handleNpc(new Request(endpoint), {}, '192.0.2.1')).status, 405)
   assert.equal((await handleNpc(post({ npcId: 'vince' }), {}, '192.0.2.1')).status, 400)
@@ -314,6 +343,50 @@ test('The proxy sends a constrained Gemini request and validates the actual SDK 
   assert.notEqual(result.caption, generated.caption)
   assert.equal(result.utterance, undefined)
   assert.equal(result.translationHint, undefined)
+})
+
+const cloudKeys = { GEMINI_API_KEY: 'fixture-key', GEMINI_NPC_MODEL: 'gemini-3.5-flash-lite' }
+const replyWith = decision => Response.json({
+  candidates: [{ finishReason: 'STOP', content: { role: 'model', parts: [{ text: JSON.stringify(decision) }] } }],
+})
+
+test('The proxy takes context by id only and turns the ids into facts itself', async t => {
+  let envelope
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    envelope = JSON.parse(options.body)
+    return replyWith({ npcId: 'tala', pose: 'curious_tilt', action: 'watch', trustDelta: 0, suspicionDelta: 0,
+      caption: 'Tala points. “Compass on reef, by coaster.”', suggestedChoices: [], source: 'cloud' })
+  })
+  const story = fresh()
+  story.acquire('salvage_flare')
+  const request = story.request('tala', { say: 'How do I get off this island?', routine: 'gathering' })
+  assert.equal(request.clue, 'leave_compass')
+  let ip = 0
+  const send = extra => handleNpc(post({ ...request, ...extra }), cloudKeys, '198.51.100.' + ++ip)
+  assert.equal((await send({})).status, 200)
+  const brief = envelope.systemInstruction.parts.map(part => part.text).join('')
+  for (const fact of [/gathering shellfish/, /Already found by the visitor: the signal flare/, /TRUE: .*brass compass/, /pale sand/,
+    /He alone carries a spear/, /outrigger canoe/, /carved post/i]) assert.match(brief, fact)
+  assert.doesNotMatch(brief, /get off this island/, 'The player’s words never reach the brief')
+  for (const bad of [{ routine: 'dancing' }, { found: ['fender'] }, { found: ['salvage_flare', 'salvage_flare'] }, { found: 'salvage_flare' },
+    { clue: 'The compass is in the volcano' }, { bag: 'buried' }]) {
+    assert.equal((await send(bad)).status, 400, JSON.stringify(bad))
+  }
+  for (const key of ['routine', 'found', 'bag', 'clue']) assert.equal((await send({ [key]: undefined })).status, 200, 'An older page may leave out ' + key)
+})
+
+test('A busy model is asked once more, and only once', async t => {
+  let calls = 0, failures = 1
+  t.mock.method(console, 'error', () => {})
+  t.mock.method(globalThis, 'fetch', async () => ++calls <= failures
+    ? Response.json({ error: { code: 503, message: 'overloaded', status: 'UNAVAILABLE' } }, { status: 503 })
+    : replyWith({ ...fallbackDecision(fresh().request('tala', { gesture: 'wave' })), source: 'cloud' }))
+  const request = fresh().request('tala', { gesture: 'wave' })
+  assert.equal((await handleNpc(post(request), cloudKeys, '203.0.113.1')).status, 200)
+  assert.equal(calls, 2)
+  calls = 0; failures = 9
+  assert.equal((await handleNpc(post(request), cloudKeys, '203.0.113.2')).status, 502)
+  assert.equal(calls, 2)
 })
 
 function readLiveEnvironment() {

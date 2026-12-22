@@ -4,7 +4,7 @@ import { quality, setDetailChoice, type DetailChoice } from './quality'
 
 const destinations = {
   beach: 'Landing cove', reef: 'Coral gardens', camp: 'Campfire', forest: 'Rainforest',
-  lagoon: 'Lagoon', wreck: 'Wanderer wreck', caves: 'Tidal caves', sunset: 'Sunset view',
+  lagoon: 'Lagoon', wreck: 'Wanderer wreck', rock: 'Wanderer’s rock', caves: 'Tidal caves', sunset: 'Sunset view',
 }
 const visits = { fishing: 'Fishing', gathering: 'Gathering', shelter: 'Storm camp' }
 export type Destination = keyof typeof destinations | keyof typeof visits
@@ -182,6 +182,8 @@ export function createWorldControls(app: HTMLElement, actions: {
   panel.onkeydown = e => e.stopPropagation()
   window.addEventListener('keydown', e => {
     if (e.code !== 'KeyG' || e.ctrlKey || e.metaKey || e.altKey || e.repeat) return
+    // Not over an ending (src/story/finale.ts)
+    if (document.body.classList.contains('finale') || document.body.classList.contains('finale-last')) return
     e.preventDefault()
     if (panel.open) panel.close()
     else open()

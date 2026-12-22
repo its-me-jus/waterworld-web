@@ -1,19 +1,14 @@
-import { HELD_ITEMS, NPC_ACTIONS, NPC_IDS, PLAYER_GESTURES } from './contract.ts'
-import type { EndingId, HeldItem, NpcAiDecision, NpcId, NpcRelationship, NpcTurnRequest, PlayerGesture, StoryState } from './contract.ts'
+import { BAG_STATES, canSpeak, HELD_ITEMS, NPC_ACTIONS, NPC_IDS, PLAYER_GESTURES } from './contract.ts'
+import type { EndingId, HeldItem, NpcAiDecision, NpcId, NpcRelationship, NpcRoutine, NpcTurnRequest, PlayerGesture, StoryState } from './contract.ts'
+import { clueFor, nudgeFor, topicOf } from './clues.ts'
+import { canBurnWad, foundSalvage, isSalvage, openEndings, remembers, SALVAGE_FLAGS, WAD } from './progress.ts'
 
 const SAVE_KEY = 'waterworld.heist.v1'
 const INITIAL_CASH = 2_400_000
-const WAD = 10_000
 const HISTORY_LIMIT = 6
 const GOSSIP_LIMIT = 12
-const salvageFlags = {
-  salvage_compass: 'salvagedCompass',
-  salvage_flare: 'salvagedFlare',
-  radio_battery: 'salvagedBattery',
-} as const
-type Salvage = keyof typeof salvageFlags
 type SaveStorage = Pick<Storage, 'getItem' | 'setItem'>
-type TurnInput = { gesture?: PlayerGesture; say?: string; talaPresent?: boolean; trespassing?: boolean }
+type TurnInput = { gesture?: PlayerGesture; say?: string; talaPresent?: boolean; trespassing?: boolean; routine?: NpcRoutine }
 
 function defaultStory(): StoryState {
   const relationship = (suspicion: number): NpcRelationship => ({ trust: 0, suspicion, met: false, history: [] })
@@ -21,7 +16,7 @@ function defaultStory(): StoryState {
     cashAmount: INITIAL_CASH, bagState: 'carried', inventory: ['cash_bag', 'cash_wad'], heldItem: 'cash_bag',
     relationships: { kael: relationship(3), tala: relationship(1), oru: relationship(2) },
     gossip: [], ending: null,
-    flags: { seenSmoke: false, foundTotem: false, stashedCashInCaves: false, metTala: false, survivedKael: false,
+    flags: { seenSmoke: false, foundTotem: false, foundCaves: false, stashedCashInCaves: false, metTala: false, survivedKael: false,
       metOru: false, salvagedCompass: false, salvagedFlare: false, salvagedBattery: false, burnedCash: false, timesCaptured: 0 },
   }
 }
@@ -75,7 +70,7 @@ function load(storage: SaveStorage | null): StoryState {
     const raw: unknown = JSON.parse(saved)
     if (!record(raw)) return state
     state.cashAmount = integer(raw.cashAmount, 0, INITIAL_CASH, INITIAL_CASH)
-    if (member(raw.bagState, ['carried', 'dropped', 'stashed_caves'])) state.bagState = raw.bagState
+    if (member(raw.bagState, BAG_STATES)) state.bagState = raw.bagState
     if (Array.isArray(raw.inventory)) state.inventory = [...new Set(raw.inventory.filter((item): item is HeldItem => member(item, HELD_ITEMS) && item !== 'none'))]
     if (member(raw.heldItem, HELD_ITEMS)) state.heldItem = raw.heldItem
     if (record(raw.flags)) {
@@ -90,11 +85,12 @@ function load(storage: SaveStorage | null): StoryState {
     state.flags.metTala = state.relationships.tala.met
     state.flags.metOru = state.relationships.oru.met
     if (state.bagState === 'stashed_caves') state.flags.stashedCashInCaves = true
-    for (const item of Object.keys(salvageFlags) as Salvage[]) {
-      if (state.inventory.includes(item)) state.flags[salvageFlags[item]] = true
-    }
+    if (state.flags.stashedCashInCaves) state.flags.foundCaves = true
+    for (const item of state.inventory.filter(isSalvage)) state.flags[SALVAGE_FLAGS[item]] = true
     if (Array.isArray(raw.gossip)) state.gossip = raw.gossip.slice(-GOSSIP_LIMIT).map(note => text(note, 160)).filter(Boolean)
     if (member(raw.ending, ['smart_escape', 'stealth_heist', 'burn_the_bag'])) state.ending = raw.ending
+    // Runs saved before the last wad was safe could be stranded without one
+    if (!state.ending) state.cashAmount = Math.max(WAD, state.cashAmount)
     syncCashInventory(state)
   } catch { return defaultStory() }
   return state
@@ -132,7 +128,14 @@ export function createStoryState(storage: SaveStorage | null = defaultStorage())
     if (gesture === 'drop_bag' && state.bagState !== 'carried') gesture = 'empty_hands'
     const turn: NpcTurnRequest = { npcId, heldItem: state.heldItem, relationship: structuredClone(state.relationships[npcId]),
       gossip: state.gossip.slice(-8), talaTrust: tala.trust, talaTranslating,
-      ...(gesture ? { gesture } : {}), ...(say ? { say } : {}), ...(input.trespassing ? { trespassing: true } : {}) }
+      ...(gesture ? { gesture } : {}), ...(say ? { say } : {}), ...(input.trespassing ? { trespassing: true } : {}),
+      ...(input.routine ? { routine: input.routine } : {}), found: foundSalvage(state), bag: state.bagState }
+    // A question gets its answer. A gesture they have seen already gets pointed at the next thing.
+    if (canSpeak(turn)) {
+      const topic = gesture ? null : topicOf(say)
+      if (topic) turn.clue = clueFor(npcId, topic, state)
+      else if (gesture !== 'offer_cash' && gesture !== 'offer_item' && remembers(turn.relationship.history, gesture)) turn.clue = nudgeFor(npcId, state)
+    }
     pending.set(turn, revision)
     return turn
   }
@@ -151,9 +154,10 @@ export function createStoryState(storage: SaveStorage | null = defaultStorage())
     if (npcId === 'tala') state.flags.metTala = true
     if (npcId === 'oru') state.flags.metOru = true
     if (npcId === 'kael' && trust > 0 && suspicion < 0 && decision.action !== 'attack_chase') state.flags.survivedKael = true
+    if (npcId === 'tala' && (decision.action === 'beckon_to_caves' || turn.clue === 'quiet_caves')) state.flags.foundCaves = true
     if (gesture === 'drop_bag') state.bagState = 'dropped'
     if (gesture === 'empty_hands' || gesture === 'drop_bag') state.heldItem = 'none'
-    if (gesture === 'offer_item' && decision.action === 'accept_offer' && Object.hasOwn(salvageFlags, turn.heldItem)) {
+    if (gesture === 'offer_item' && decision.action === 'accept_offer' && isSalvage(turn.heldItem)) {
       state.inventory = state.inventory.filter(item => item !== turn.heldItem)
       state.heldItem = 'none'
     }
@@ -173,9 +177,9 @@ export function createStoryState(storage: SaveStorage | null = defaultStorage())
     return true
   }
   function acquire(item: HeldItem) {
-    if (state.ending || item !== 'spear' && !Object.hasOwn(salvageFlags, item) || state.inventory.includes(item)) return false
+    if (state.ending || item !== 'spear' && !isSalvage(item) || state.inventory.includes(item)) return false
     if (item !== 'spear') {
-      const flag = salvageFlags[item as Salvage]
+      const flag = SALVAGE_FLAGS[item]
       if (state.flags[flag]) return false
       state.flags[flag] = true
     }
@@ -192,7 +196,7 @@ export function createStoryState(storage: SaveStorage | null = defaultStorage())
   function stashBag() {
     if (state.ending || state.bagState !== 'carried') return false
     state.bagState = 'stashed_caves'
-    state.flags.stashedCashInCaves = true
+    state.flags.stashedCashInCaves = state.flags.foundCaves = true
     syncCashInventory(state)
     commit()
     return true
@@ -206,27 +210,25 @@ export function createStoryState(storage: SaveStorage | null = defaultStorage())
     return true
   }
   function burnCash() {
-    if (state.ending || state.bagState !== 'carried' || state.cashAmount < WAD) return false
-    state.cashAmount -= WAD
-    state.flags.burnedCash = true
+    if (!canBurnWad(state)) return false
+    state.cashAmount = Math.max(WAD, state.cashAmount - WAD)
+    if (!state.flags.burnedCash) {
+      // The first sensible thing anyone has done with the stuff. It only counts once: after that it is just a habit.
+      state.flags.burnedCash = true
+      adjust(state.relationships.oru, 1, 0)
+      adjust(state.relationships.kael, 0, -1)
+      state.gossip = [...state.gossip, 'The stranger put wet money on the camp fire. Oru calls it the first sensible use of it.'].slice(-GOSSIP_LIMIT)
+    }
     syncCashInventory(state)
     commit()
     return true
   }
-  function discover(flag: 'seenSmoke' | 'foundTotem') {
+  function discover(flag: 'seenSmoke' | 'foundTotem' | 'foundCaves') {
     if (state.ending || state.flags[flag]) return
     state.flags[flag] = true
     commit()
   }
-  function availableEndings(): EndingId[] {
-    if (state.ending) return []
-    const endings: EndingId[] = []
-    const { tala, oru } = state.relationships
-    if (tala.met && tala.trust >= 4 && oru.met && oru.trust >= 3 && state.flags.salvagedCompass) endings.push('smart_escape')
-    if (state.bagState === 'stashed_caves' && state.cashAmount >= WAD && state.flags.foundTotem && state.flags.salvagedBattery) endings.push('stealth_heist')
-    if (state.bagState === 'carried' && state.flags.burnedCash) endings.push('burn_the_bag')
-    return endings
-  }
+  const availableEndings = () => openEndings(state)
   function finish(ending: EndingId) {
     if (!availableEndings().includes(ending)) return false
     state.ending = ending
@@ -239,7 +241,7 @@ export function createStoryState(storage: SaveStorage | null = defaultStorage())
   function onCaptured() {
     if (state.ending) return
     state.flags.timesCaptured++
-    if (state.bagState === 'carried') state.cashAmount = Math.max(0, state.cashAmount - WAD)
+    if (state.bagState === 'carried') state.cashAmount = Math.max(WAD, state.cashAmount - WAD)
     state.heldItem = 'none'
     syncCashInventory(state)
     commit()
@@ -247,6 +249,9 @@ export function createStoryState(storage: SaveStorage | null = defaultStorage())
   function resumeAfterEnding() {
     if (!state.ending) return
     state.ending = null
+    // One wad in the middle of the bag was too wet to burn
+    state.cashAmount = Math.max(WAD, state.cashAmount)
+    syncCashInventory(state)
     commit()
   }
   function reset() { state = defaultStory(); commit() }

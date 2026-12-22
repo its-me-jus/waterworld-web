@@ -249,15 +249,26 @@ body.underwater #bubbles {
   transition: opacity 0.9s ease, bottom 0.25s ease;
   max-width: 80vw;
   text-align: center;
-  color: rgba(222, 238, 244, 0.9);
-  font-size: 0.85rem;
+  color: rgba(236, 246, 249, 0.97);
+  font-size: clamp(0.92rem, 0.8rem + 0.35vw, 1.12rem);
+  line-height: 1.45;
   font-style: italic;
-  letter-spacing: 0.06em;
-  text-shadow: 0 1px 8px rgba(3, 14, 20, 0.95);
+  letter-spacing: 0.04em;
+  /* Tight, then wide: it has to stay readable over white surf and pale sand. */
+  text-shadow: 0 0 3px rgba(3, 14, 20, 0.85), 0 1px 7px rgba(3, 14, 20, 0.9), 0 0 22px rgba(3, 14, 20, 0.75);
 }
 
 #whisper.on {
   opacity: 1;
+}
+
+/* A soft pool of dark behind the words: they turn up over surf, pale sand and the camp fire. */
+#whisper::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: -1.5rem -2.6rem;
+  background: radial-gradient(closest-side, rgba(3, 14, 20, 0.46), rgba(3, 14, 20, 0.3) 50%, transparent);
 }
 
 /* —— the drop —— */

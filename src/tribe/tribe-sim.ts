@@ -14,6 +14,7 @@ import type {
   TidalCavesLike,
   TribePlayerState,
   TribeWeather,
+  WitnessEvent,
 } from './types'
 
 /**
@@ -136,6 +137,10 @@ const WATCH_RANGE = 21
 const FIRE_CLEAR = 1.25
 /** The walk round the fire: outside the ends of its logs, inside the seats. */
 const FIRE_ROUND = 1.7
+/** How far off money going on the fire is still something to look at. */
+const WITNESS_RANGE = 35
+/** The nearest Oru will scoot his seat to the fire: any closer and he is sitting on a log. */
+const SCOOT_R = 1.42
 /** Where someone stands to feed it: far enough back that a bend toward it stops at the ends of the logs. */
 const TEND_R = 1.9
 
@@ -536,8 +541,36 @@ type Glance = {
   pri: number
 }
 
+/** Money on the fire, and how far through taking that in they are. */
+type Witness = {
+  /** What they are taking in now: 0 nothing, 1 the first time, 2 the second, 3 any time after that. */
+  tier: number
+  /** The next one, and when it reaches them: nobody is as quick as anybody else. */
+  due: number
+  at: number
+  /** The beat they are on (W_ below), and when it is over. */
+  step: number
+  until: number
+  since: number
+  /** They were sitting down to begin with. */
+  sat: boolean
+  /** The one whose reaction the whisper describes, this time and next. */
+  tells: boolean
+  dueTells: boolean
+  /** How much notice he had taken of you before he came to look. */
+  alert: number
+  x: number
+  z: number
+  /** Where Kael stands to look into the pit. */
+  sx: number
+  sz: number
+}
+
 type Npc = {
   id: NpcId
+  wit: Witness
+  /** The player has won them round: they are glad to see them, from further off. */
+  friend: boolean
   work: IslanderMotion['work']
   workPhase: number
   greetAt: number
@@ -766,6 +799,8 @@ export type NpcDebugState = {
   /** The last narration line sent (shared by all three), and when on the sim's clock. */
   whisper: string
   whisperAt: number
+  /** Taking in money on the fire: 0 not, else which time it was. */
+  witnessing: number
 }
 
 export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
@@ -1199,6 +1234,8 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     group.add(rig.root)
     const n: Npc = {
       id,
+      wit: { tier: 0, due: 0, at: 0, step: 0, until: 0, since: 0, sat: false, tells: false, dueTells: false, alert: 0, x: 0, z: 0, sx: 0, sz: 0 },
+      friend: false,
       work: undefined, workPhase: 0, greetAt: -Infinity, greeted: false,
       rig,
       cls: id === 'tala' ? 'wade' : 'dry',
@@ -1979,6 +2016,8 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     else n.alert -= dt * 0.06
     if (n.state === 'warn' || n.state === 'stalk' || n.state === 'charge' || n.state === 'edge_hold') n.alert = Math.max(n.alert, 0.7)
     n.alert = clamp(n.alert, 0, 1)
+    // A friend who has been out of the camp and comes back is worth a second wave
+    if (n.friend && n.dist > 34) n.greeted = false
     // An encounter ends when the player has been well away for a while
     if (n.dist > 60) n.awayT += dt
     else n.awayT = 0
@@ -2944,6 +2983,7 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     n.wadeFed = 0
     n.greetAt = -Infinity
     n.greeted = false
+    n.wit.tier = n.wit.due = 0
     n.speed = 0
     n.want = 0
     n.cruise = 0
@@ -3631,7 +3671,7 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
 
   function canGreet(n: Npc) {
     return (n.state === 'schedule' || n.state === 'curious' || n.state === 'watch') &&
-      n.dist >= 2.25 && n.dist < 10 && n.swim < .2 && P.held !== 'spear' && P.speed < 1.6 &&
+      n.dist >= 2.25 && n.dist < (n.friend ? 17 : 10) && n.swim < .2 && P.held !== 'spear' && P.speed < (n.friend ? 2.6 : 1.6) &&
       (n.id !== 'kael' || (stormy && n.act.kind === 'shelter' && n.arrived))
   }
 
@@ -3661,8 +3701,384 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     return true
   }
 
+  // —— money on the fire ——————————————————————————————————————
+  //
+  // Whoever is there sees it, and says so with their body: each a beat apart,
+  // each in their own way, and less every time. It only ever borrows somebody
+  // from their day. A raised spear, a rush or a conversation has them at once,
+  // and a warning or a chase never lets go of them to begin with.
+
+  const W_FIRE = 1
+  const W_YOU = 2
+  const W_LAUGH = 3
+  const W_WARM = 4
+  const W_TOAST = 5
+  const W_SCOOT = 6
+  const W_COME = 7
+  const W_PIT = 8
+  const W_AGAIN = 9
+  const W_HOME = 10
+  const W_PUZZLE = 11
+  const W_OTHER = 12
+  const W_AWAY = 13
+
+  /** On edge, or past it: their eyes may flick to the fire, and that is all it gets. */
+  const onEdge = (n: Npc) => n.state !== 'schedule' && n.state !== 'watch' && n.state !== 'curious'
+
+  /** Nothing but air between their eyes and the fire. It flares and it stinks: which way they face does not matter. */
+  function clearTo(n: Npc, x: number, y: number, z: number) {
+    const eye = eyeOf(n)
+    for (const f of SIGHT_SAMPLES) {
+      if (ground(n.x + (x - n.x) * f, n.z + (z - n.z) * f) > eye + (y - eye) * f + 0.4) return false
+    }
+    return true
+  }
+
+  function witness(event: WitnessEvent) {
+    if (event.kind !== 'burn') return
+    const { x, z } = event
+    const y = ground(x, z) + 0.7
+    const tier = clamp(Math.floor(event.count), 1, 3)
+    // The fire's own crack and spit
+    opts.onWork?.('oru', 'stoke')
+    let teller: Npc | null = null
+    for (const n of npcs) {
+      if (!n.visible || n.state === 'captured' || n.swim > 0.2 || Math.hypot(n.x - x, n.z - z) > WITNESS_RANGE || !clearTo(n, x, y, z)) continue
+      const delay = n.id === 'tala' ? rnd(n, 0.3, 0.6) : n.id === 'oru' ? rnd(n, 0.75, 1.1) : rnd(n, 1.4, 2)
+      if (onEdge(n)) {
+        // The spear stays exactly where it is. The eyes cannot help it.
+        if (n.state !== 'charge' && n.state !== 'stalk') glance(n, 'the money on the fire', -2, delay * 0.4, rnd(n, 0.6, 0.9), 3, x, y, z)
+        continue
+      }
+      if (P.held === 'spear') {
+        glance(n, 'the money on the fire', -2, delay * 0.4, 1, 3, x, y, z)
+        continue
+      }
+      // In the middle of an answer: a look at it now, and the rest when they have finished with you
+      if (n.ai) glance(n, 'the money on the fire', -2, delay * 0.4, rnd(n, 0.8, 1.2), 3, x, y, z)
+      const w = n.wit
+      w.x = x
+      w.z = z
+      // Somebody burning it by the fistful is still the first time for a man who has not looked up yet
+      if (!w.due || w.tier) w.due = tier
+      w.at = Math.max(now + delay, n.ai ? n.ai.until + 0.1 : 0)
+      w.dueTells = false
+      if (!teller || n.id === 'oru' || teller.id === 'tala') teller = n
+    }
+    if (teller) teller.wit.dueTells = true
+  }
+
+  /** One line for the lot of them, said when the body says it. */
+  function tell(n: Npc) {
+    const w = n.wit
+    if (!w.tells) return
+    w.tells = false
+    if (n.id === 'oru') {
+      whisper(w.tier === 1 ? 'The old man looks at the fire, then at you. It is the best thing he has seen all year.'
+        : w.tier === 2 ? 'The old man lifts a hand, the way you would to whoever bought the second round.'
+          : 'The old man does not look up. He shuffles a little closer to the warmth.')
+    } else if (n.id === 'kael') {
+      whisper(w.tier === 1 ? 'The tall man looks into the fire for some time. Then at you. He has no drill for this.'
+        : 'The tall man watches your money go up. He has stopped trying to work it out.')
+    } else {
+      whisper(w.tier === 1 ? 'The girl holds out her palms. Ten thousand dollars turns out to be about one pair of warm hands.'
+        : 'The girl warms her hands on your money and does not look round.')
+    }
+  }
+
+  function beat(n: Npc, step: number, secs: number) {
+    n.wit.step = step
+    n.wit.since = now
+    n.wit.until = now + secs
+  }
+
+  /** Back to the day. Seated they simply go on sitting; anyone else picks it up from where they stand. */
+  function doneWatching(n: Npc) {
+    n.wit.tier = 0
+    // They have had a good look at you by now: no "looks up" and no "steps out of the trees" after this
+    n.said.seen = true
+    if (n.wit.sat && (n.act.kind === 'seat' || n.act.kind === 'camp')) {
+      n.pose = 'sit_fire'
+      setStep(n, S_REST, rnd(n, 3, 7))
+      return
+    }
+    setActivity(n, 'none')
+    if (n.id !== 'kael') return
+    // He came to look at the fire, not to catch you at it: what he knew of you before is what he knows now.
+    // His rules take it from there, as they would have.
+    n.alert = Math.min(n.alert, n.wit.alert)
+    if (n.state === 'watch') {
+      n.state = 'schedule'
+      n.stateAt = now
+    }
+  }
+
+  /** Somewhere round the fire Kael can see into the pit and be seen doing it: off to one side, clear of the seats and of you. */
+  function pitSpot(n: Npc) {
+    const w = n.wit
+    let best = Infinity
+    const px = P.x - w.x
+    const pz = P.z - w.z
+    const pl = Math.hypot(px, pz) || 1
+    for (let i = 0; i < 24; i++) {
+      const a = (i * TAU) / 24
+      // Close enough for the light to be on his face
+      const x = w.x + Math.cos(a) * 2.45
+      const z = w.z + Math.sin(a) * 2.45
+      if (Math.abs(ground(x, z) - fire.y) > 0.9 || Math.hypot(x - P.x, z - P.z) < 2.4) continue
+      let crowd = 0
+      for (const o of npcs) if (o !== n && Math.hypot(o.x - x, o.z - z) < 1.5) crowd = 1
+      if (crowd) continue
+      // Across the fire from the player, but not dead across: a third of the way round, on his own side
+      const across = Math.abs(((Math.cos(a) * px + Math.sin(a) * pz) / pl) + 0.45)
+      const score = across * 6 + Math.hypot(x - n.x, z - n.z) * 0.35
+      if (score < best) {
+        best = score
+        w.sx = x
+        w.sz = z
+      }
+    }
+    return best < Infinity
+  }
+
+  /** The next one has reached them. What they were in the middle of, they finish first. */
+  function takeUp(n: Npc) {
+    const w = n.wit
+    if (!w.due || now < w.at) return
+    if (w.tier && (w.step === W_FIRE || w.step === W_YOU || (w.step !== W_WARM && w.step < W_COME && now < w.until))) return
+    const staying = n.id === 'kael' && w.tier > 0 && w.step >= W_COME && w.step <= W_AGAIN
+    w.sat = (n.pose === 'sit_fire' && n.arrived) || (w.tier > 0 && w.sat)
+    if (!w.tier) w.alert = n.alert
+    w.tier = w.due
+    w.due = 0
+    w.tells = w.dueTells
+    n.gl.until = -Infinity
+    if (staying) {
+      // Kael, on his way over or already at the pit, stays to see this one as well
+      if (w.step !== W_COME) beat(n, W_PIT, rnd(n, 2.2, 2.7))
+      return
+    }
+    if (!w.sat) stop(n)
+    if (n.id === 'oru') {
+      // Long enough for the smoke to go: whatever he makes of it is for you to see
+      beat(n, W_FIRE, w.tier === 1 ? rnd(n, 1.7, 2.1) : rnd(n, 2.4, 2.8))
+    } else if (n.id === 'tala') beat(n, w.tier === 1 ? W_FIRE : W_WARM, w.tier === 1 ? 1.1 : rnd(n, 5, 7))
+    else beat(n, w.tier === 3 ? W_AWAY : W_FIRE, rnd(n, 1.1, 1.5))
+  }
+
+  /** Runs whoever is taking it in. Returns false to let the day, or the encounter, go on. */
+  function watchBurn(n: Npc, aiBusy: boolean): boolean {
+    const w = n.wit
+    if (!w.tier && !w.due) return false
+    if (aiBusy) {
+      // You are talking to them. What they were doing stops; what they have not got to yet keeps, for as long as an answer lasts
+      if (w.tier) w.tier = w.due = 0
+      else if (now >= w.at) w.at = now + 0.2
+      if (n.ai && now - n.ai.start > 14) w.due = 0
+      return false
+    }
+    const rushed = P.speed > 2 && n.approach > 1.4 && n.dist < 12
+    // You burnt it and walked off: there is nobody left to look at about it
+    const gone = Math.hypot(P.x - w.x, P.z - w.z) > 28
+    if (onEdge(n) || P.held === 'spear' || rushed || gone || (n.id === 'kael' && n.dist < 2 && n.approach > 0.25)) {
+      // Something else to think about, and nothing here to slow it down
+      if (w.tier && n.pose !== 'sit_fire') setActivity(n, 'none')
+      w.tier = w.due = 0
+      return false
+    }
+    takeUp(n)
+    if (!w.tier) return false
+    n.work = undefined
+    n.workPhase = 0
+    n.reach = 0
+    n.greeted = true
+    n.greetAt = -Infinity
+    if (now >= w.until) {
+      if (n.id === 'oru') nextOru(n)
+      else if (n.id === 'tala') nextTala(n)
+      else nextKael(n)
+      if (!w.tier) return true
+    }
+    const near = Math.hypot(n.x - w.x, n.z - w.z)
+    switch (w.step) {
+      case W_FIRE:
+      case W_PIT:
+      case W_AGAIN:
+        if (w.sat) n.pose = 'sit_fire'
+        else {
+          n.pose = 'idle'
+          face(n, w.x, w.z)
+        }
+        // Into the pit, or at the blaze from a way off
+        lookTo(n, 'the money on the fire', w.x, fire.y + (w.step === W_FIRE ? 0.75 : 0.12), w.z, 4)
+        if (w.step === W_PIT && !w.sat && near < 4) n.reach = 0.2 * smooth01((now - w.since) / 0.7) * smooth01((w.until - now) / 0.5)
+        n.doing = 'look at what you did to the fire'
+        break
+      case W_YOU:
+        if (w.sat) n.pose = 'sit_fire'
+        else n.pose = n.id === 'kael' ? 'curious_tilt' : 'idle'
+        lookPlayer(n, 4)
+        if (!w.sat) faceLazy(n, P.x, P.z, n.id === 'kael' ? 0.7 : 0.35, 0.3)
+        n.doing = 'look at you'
+        break
+      case W_LAUGH:
+        // Up on his feet with his head back, then folded over it, then up again for air
+        n.pose = 'laugh_baffled'
+        n.reach = 0.8 * smooth01((now - w.since - 1.3) / 0.35) * smooth01((w.since + 2.6 - now) / 0.4)
+        lookPlayer(n, 4)
+        n.doing = 'laugh'
+        break
+      case W_TOAST:
+        n.pose = w.sat ? 'sit_fire' : 'idle'
+        lookPlayer(n, 4)
+        n.work = 'greet'
+        n.workPhase = clamp((now - w.since) / 2.6, 0, 1)
+        n.doing = 'lift a hand to you'
+        break
+      case W_SCOOT: {
+        // Three hitches of the backside, never quite onto the logs
+        n.pose = 'sit_fire'
+        const k = (now - w.since) / 0.9
+        const hitch = Math.max(0, Math.sin((k % 1) * TAU)) * (k < 3 ? 1 : 0)
+        if (near > SCOOT_R) {
+          const step = hitch * 0.34 * frameDt
+          n.x += ((w.x - n.x) / near) * step
+          n.z += ((w.z - n.z) / near) * step
+        }
+        n.reach = 0.12 + 0.2 * hitch
+        lookTo(n, 'the fire', w.x, fire.y + 0.35, w.z, 4)
+        n.doing = 'shuffle closer'
+        break
+      }
+      case W_WARM:
+        n.pose = w.sat ? 'sit_fire' : 'idle'
+        if (!w.sat) face(n, w.x, w.z)
+        n.reach = 0.46
+        lookTo(n, 'the fire', w.x, fire.y + 0.3, w.z, 4)
+        n.doing = 'warm their hands on it'
+        break
+      case W_COME:
+        // Upright, spear and all: this is a man coming to see, not coming for anyone
+        n.pose = 'idle'
+        n.doing = 'come over to look'
+        if (near < 7) lookTo(n, 'the money on the fire', w.x, fire.y + 0.4, w.z, 4)
+        if (n.arrived) w.until = now
+        break
+      case W_HOME:
+        n.pose = 'idle'
+        n.doing = 'go back to his post'
+        if (near < 8 && (now - w.since) % 3.4 > 2.1) lookTo(n, 'the money on the fire', w.x, fire.y + 0.5, w.z, 4)
+        if (n.arrived) w.until = now
+        break
+      case W_PUZZLE:
+        n.pose = 'curious_tilt'
+        face(n, w.x, w.z)
+        lookPlayer(n, 4)
+        n.doing = 'still wondering about it'
+        break
+      case W_OTHER: {
+        // Are you seeing this?
+        const o = npcs[2]
+        n.pose = 'idle'
+        lookTo(n, 'the old man', o.x, o.y + o.rig.height * (o.pose === 'sit_fire' ? 0.5 : 0.9), o.z, 4)
+        n.doing = 'look to the old man about it'
+        break
+      }
+      default:
+        // He has seen it. There is a whole sea to look at.
+        n.pose = 'idle'
+        lookDir(n, 'anything else', seaYaw(n.x, n.z), 0.12, 4)
+        n.doing = 'look at something else'
+    }
+    return true
+  }
+
+  function nextOru(n: Npc) {
+    const w = n.wit
+    if (w.step === W_FIRE) {
+      if (w.tier === 1) {
+        beat(n, W_YOU, rnd(n, 1.3, 1.6))
+        n.rig.react('scoff_at_cash')
+      } else if (w.tier === 2) beat(n, W_TOAST, 2.6)
+      else if (w.sat && Math.hypot(n.x - w.x, n.z - w.z) > SCOOT_R + 0.03) beat(n, W_SCOOT, 2.7)
+      else beat(n, W_WARM, rnd(n, 5, 7))
+      tell(n)
+    } else if (w.step === W_YOU) beat(n, W_LAUGH, rnd(n, 3.8, 4.3))
+    // Down again, still pleased with it
+    else if (w.step === W_LAUGH || w.step === W_TOAST) {
+      if (w.sat) beat(n, W_WARM, rnd(n, 3.5, 5))
+      else doneWatching(n)
+    } else if (w.step === W_SCOOT) beat(n, W_WARM, rnd(n, 5, 7))
+    else doneWatching(n)
+  }
+
+  function nextTala(n: Npc) {
+    const w = n.wit
+    if (w.step === W_FIRE) {
+      beat(n, W_YOU, rnd(n, 1.3, 1.7))
+      n.rig.react('accept_offer')
+      if (!w.sat) tell(n)
+    } else if (w.step === W_YOU && w.sat) {
+      beat(n, W_WARM, rnd(n, 5, 6.5))
+      tell(n)
+    } else doneWatching(n)
+  }
+
+  function nextKael(n: Npc) {
+    const w = n.wit
+    const far = Math.hypot(n.x - w.x, n.z - w.z) > 4.5
+    switch (w.step) {
+      case W_FIRE:
+        if (far && w.tier === 1 && !stormy && pitSpot(n)) {
+          beat(n, W_COME, 20)
+          goTo(n, w.sx, w.sz, WALK * 1.15, false, 0.35)
+        } else if (far) {
+          beat(n, npcs[2].visible ? W_OTHER : W_YOU, rnd(n, 1.6, 2.2))
+          tell(n)
+        } else beat(n, W_PIT, rnd(n, 2.2, 2.7))
+        return
+      case W_COME:
+        stop(n)
+        beat(n, W_PIT, rnd(n, 2.4, 3))
+        return
+      case W_PIT:
+        beat(n, W_YOU, rnd(n, 2.6, 3.2))
+        n.rig.react('step_back')
+        opts.onCue?.('kael', 'notice')
+        tell(n)
+        return
+      case W_YOU:
+        if (far) break
+        beat(n, W_AGAIN, rnd(n, 1, 1.4))
+        return
+      case W_AGAIN:
+        if (stormy) break
+        beat(n, W_HOME, 24)
+        goTo(n, postX, postZ, WALK * 0.8, false, 0.8)
+        return
+      case W_HOME:
+        stop(n)
+        beat(n, W_PUZZLE, rnd(n, 4, 6))
+        return
+      case W_PUZZLE:
+        doneWatching(n)
+        return
+      default:
+    }
+    // Whatever this one was, he sees himself back to his post before anything else
+    if (n.act.kind === 'camp' && !stormy && Math.hypot(n.x - postX, n.z - postZ) > 3) {
+      beat(n, W_HOME, 24)
+      goTo(n, postX, postZ, WALK * 0.8, false, 0.8)
+    } else doneWatching(n)
+  }
+
   function think(n: Npc, dt: number) {
     const aiBusy = thinkAi(n)
+    if (watchBurn(n, aiBusy)) {
+      // Nobody sits, or gets up laughing, on the move
+      if ((n.pose === 'sit_fire' || n.pose === 'laugh_baffled') && n.speed > 0.15) n.pose = 'idle'
+      return
+    }
     const waveReply = lastGesture === 'wave' && now - lastGestureAt < 4 &&
       (n.ai?.action === 'watch' || n.ai?.action === 'idle')
     if ((aiBusy && !waveReply) || !greeting(n)) {
@@ -4191,6 +4607,7 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
       swim: n.swim,
       whisper: lastWhisper,
       whisperAt: lastWhisperAt,
+      witnessing: n.wit.tier,
     }
   }
 
@@ -4313,11 +4730,21 @@ export function createTribeSim(scene: THREE.Scene, opts: TribeSimOptions) {
     testRoute,
     update,
     applyAiDecision,
+    /** The player is putting a question to Tala or Oru: they stay for it. Call it for as long as that lasts. */
+    attend(id: NpcId) {
+      const n = byId(id)
+      if (n.id === 'kael' || n.state === 'captured') return
+      if (n.ai) n.ai.until = Math.max(n.ai.until, now + 2)
+      else applyAiDecision(id, 'watch')
+    },
     getNearestNpc,
     getPerceptionSnapshot,
     resetEncounters,
     getNpcState,
     playerGesture,
+    witness,
+    /** Somebody is, or is no longer, at ease with the player: a friend gets a wave from further off, once a visit. */
+    setAtEase(id: NpcId, yes: boolean) { byId(id).friend = yes },
     npcs: npcs.map((n) => ({ id: n.id, rig: n.rig })) as readonly { readonly id: NpcId; readonly rig: IslanderRig }[],
   }
 }
