@@ -13,6 +13,7 @@ import type {
 } from '../tribe/types'
 import { oceanState, sampleOcean } from '../waves'
 import { createCamp, type CampFireState } from './camp'
+import { FED_FOR, fedFlash, fedSulk, feedFlames, fireTaken } from './camp-fire'
 import {
   TAU,
   UP,
@@ -1316,6 +1317,25 @@ export function createHeistProps(scene: THREE.Scene, opts: HeistPropsOptions): H
   })
   Object.assign(tris, camp.triangles)
 
+  // What the fire does about money. The flames keep their own time once they have been told;
+  // the light only ever has its intensity changed, on top of what camp.ts gives it each frame.
+  const flames = fireGroup.getObjectByName('Flames')
+  let fedAt = -Infinity
+  let fedSize = 1
+  function feedFire(count: number) {
+    // A second handful in the same breath is the same whoof
+    if (now - fedAt < 0.5 && now >= fedAt) return
+    fedAt = now
+    fedSize = Math.min(1.6, Math.max(0.6, count / 24))
+    if (flames) feedFlames(flames, now, fedSize)
+  }
+  function fedLight(t: number) {
+    const age = t - fedAt
+    if (!camp.fire.burning || age < 0 || age > FED_FOR) return
+    const flutter = 0.74 + 0.26 * Math.sin(t * 33) * Math.sin(t * 19 + 1)
+    fireLight.intensity = fireLight.intensity * (1 - 0.34 * fedSulk(age)) + 34 * fedSize * fedFlash(age) * flutter
+  }
+
   // —— salvage ——
   const salvage: Salvage[] = []
   const makeSalvage = (id: SalvageId, label: string, geo: THREE.BufferGeometry, roughness: number, metalness: number) => {
@@ -1907,6 +1927,8 @@ export function createHeistProps(scene: THREE.Scene, opts: HeistPropsOptions): H
     }
     bagPickUp()
     clearBills()
+    fedAt = -Infinity
+    if (flames) feedFlames(flames, -1e3, 0)
   }
 
   const modifiers: MovementModifiers = { ...UNBURDENED }
@@ -1927,6 +1949,8 @@ export function createHeistProps(scene: THREE.Scene, opts: HeistPropsOptions): H
     if (eye) for (const a of anchors) if (eye.distanceToSquared(a) < FAR2) anyNear = true
 
     camp.update(dt, t, weather, eye, stoke)
+    fedLight(t)
+    fireTaken.by?.(t)
 
     if (anyNear) {
       for (const s of salvage) {
@@ -1976,7 +2000,10 @@ export function createHeistProps(scene: THREE.Scene, opts: HeistPropsOptions): H
     bag,
     getMovementModifiers,
     burstCashBills: (origin, count) => spawnBills(origin, count, false),
-    burnCashBills: (origin, count) => spawnBills(origin, count, true),
+    burnCashBills: (origin, count) => {
+      if (Math.hypot(origin.x - fireAt.x, origin.z - fireAt.z) < 1.5) feedFire(count)
+      return spawnBills(origin, count, true)
+    },
     getNearbyInteractable,
     pickUp,
     isInWorld,

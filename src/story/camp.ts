@@ -160,6 +160,131 @@ const WHITE = hex('#ffffff')
 
 const v3 = (x: number, y: number, z: number) => new THREE.Vector3(x, y, z)
 
+/** Wood grain round a pole, and a paler cut end. */
+const grain =
+  (base: THREE.Color, dark: THREE.Color, seed: number, cut = CUT): Painter =>
+  (p, n, c) => {
+    if (Math.abs(n.y) > 0.9) c.copy(cut)
+    else c.copy(base).lerp(dark, 0.5 + 0.5 * Math.sin(Math.atan2(p.x, p.z) * 3 + p.y * 2.3 + seed))
+  }
+
+const _face = new THREE.Vector3()
+const _edge = new THREE.Vector3()
+const _middle = new THREE.Vector3()
+/** A flat piece that must face away from (or toward) a point, whatever order its corners came in. */
+function facing(
+  b: Batch,
+  a: THREE.Vector3,
+  bb: THREE.Vector3,
+  c: THREE.Vector3,
+  d: THREE.Vector3,
+  from: THREE.Vector3,
+  away: boolean,
+  colour: THREE.Color,
+  colourTop?: THREE.Color,
+) {
+  _face.subVectors(bb, a).cross(_edge.subVectors(d, a))
+  _middle.copy(a).add(bb).add(c).add(d).multiplyScalar(0.25).sub(from)
+  if (_face.dot(_middle) > 0 === away) b.quad(a, bb, c, d, colour, undefined, colourTop)
+  else b.quad(bb, a, d, c, colour, undefined, colourTop)
+}
+
+/** A paddle from its grip to the tip of its blade. */
+export function buildPaddle(b: Batch, from: THREE.Vector3, to: THREE.Vector3, seed: number, rich: boolean) {
+  const dir = new THREE.Vector3().subVectors(to, from)
+  const len = dir.length()
+  dir.normalize()
+  const neck = from.clone().addScaledVector(dir, len * 0.62)
+  b.add(pole(from, neck, 0.019, 0.017, 5, grain(POLE, POLE_DARK, seed), true))
+  const blade = stripBasic(new THREE.SphereGeometry(1, rich ? 6 : 4, rich ? 3 : 2))
+  place(blade, 0, 0, 0, undefined, 0.085, len * 0.2, 0.012)
+  const c = neck.clone().addScaledVector(dir, len * 0.19)
+  b.add(place(blade, c.x, c.y, c.z, new THREE.Quaternion().setFromUnitVectors(UP, dir)), POLE.clone().lerp(POLE_PALE, 0.4))
+}
+
+/** Half the outrigger's length along her keel, in her own frame. */
+export const OUTRIGGER_HALF = 2.75
+/** The hull's lines at x along her: half beam, keel and gunwale heights. */
+export function outriggerLines(x: number) {
+  const at = Math.min(1, Math.abs(x) / OUTRIGGER_HALF)
+  return {
+    beam: 0.25 * Math.pow(Math.max(0, 1 - Math.pow(at, 2.4)), 0.55) + 0.012,
+    keel: 0.2 * Math.pow(at, 3),
+    sheer: 0.45 + 0.17 * Math.pow(at, 2.6),
+  }
+}
+
+/**
+ * The islanders' outrigger: x toward the bow, y up from the keel, z toward the
+ * float. The camp's lies on the beach, float and keel on the same sand; a boat
+ * under way (src/story/finale-boat.ts) wants more sections, her float lifted
+ * to the waterline, and no paddle left lying in her.
+ */
+export function buildOutrigger(
+  out: Batch,
+  rich: boolean,
+  { sections: n = rich ? 11 : 8, floatLift = 0, paddle = true }: { sections?: number; floatLift?: number; paddle?: boolean } = {},
+) {
+  const stick = (from: THREE.Vector3, to: THREE.Vector3, r0: number, r1: number, colour: THREE.Color | Painter, sides: number, capped = false) =>
+    out.add(pole(from, to, r0, r1, sides, colour, capped))
+  const half = OUTRIGGER_HALF
+  const th = 0.03
+  type Section = { outer: THREE.Vector3[]; inner: THREE.Vector3[] }
+  const sections: Section[] = []
+  for (let i = 0; i < n; i++) {
+    const t = -1 + (2 * i) / (n - 1)
+    const x = t * half
+    const { beam: b, keel, sheer } = outriggerLines(x)
+    const bi = Math.max(0.004, b - th)
+    const outer = [-1, -0.92, -0.52, 0, 0.52, 0.92, 1].map((k, j) => {
+      const y = j === 0 || j === 6 ? sheer : j === 1 || j === 5 ? keel + (sheer - keel) * 0.45 : j === 3 ? keel : keel + 0.055
+      return v3(x, y, k * b)
+    })
+    const inner = [-1, -0.9, -0.48, 0, 0.48, 0.9, 1].map((k, j) => {
+      const y = j === 0 || j === 6 ? sheer : j === 1 || j === 5 ? keel + 0.05 + (sheer - keel) * 0.45 : j === 3 ? keel + 0.07 : keel + 0.1
+      return v3(x * 0.985, Math.min(sheer, y), k * bi)
+    })
+    sections.push({ outer, inner })
+  }
+  for (let i = 0; i + 1 < n; i++) {
+    const a = sections[i]
+    const b = sections[i + 1]
+    const heart = v3((a.outer[3].x + b.outer[3].x) / 2, (a.outer[3].y + a.outer[0].y) / 2 + 0.05, 0)
+    for (let k = 0; k < 6; k++) {
+      // Dark oiled sides, an ochre strake under the gunwale, worn pale along the keel where she is dragged
+      const girth = (j: number) => (j === 0 || j === 6 ? HULL_RAIL : j === 3 ? HULL_WORN : j === 2 || j === 4 ? HULL_MID : HULL)
+      facing(out, a.outer[k], b.outer[k], b.outer[k + 1], a.outer[k + 1], heart, true, girth(k), girth(k + 1))
+      facing(out, a.inner[k], b.inner[k], b.inner[k + 1], a.inner[k + 1], heart, false, HULL_IN)
+    }
+    // The gunwales
+    const below = v3(heart.x, -1, 0)
+    facing(out, a.outer[0], b.outer[0], b.inner[0], a.inner[0], below, true, POST_DARK)
+    facing(out, a.outer[6], b.outer[6], b.inner[6], a.inner[6], below, true, POST_DARK)
+  }
+  // Two booms lashed across her, arching out to the float
+  for (const bx of [-0.95, 0.95]) {
+    const pts = [v3(bx, 0.49, -0.34), v3(bx, 0.53, 0.5), v3(bx, 0.44 + floatLift * 0.5, 1.15), v3(bx, 0.3 + floatLift, 1.52)]
+    for (let k = 0; k + 1 < pts.length; k++) stick(pts[k], pts[k + 1], 0.032, 0.03, grain(POLE, POLE_DARK, bx + k), 5, k === 0)
+    // Sennit where each boom crosses a gunwale
+    if (rich) for (const z of [-0.26, 0.26]) stick(v3(bx - 0.05, 0.5, z), v3(bx + 0.05, 0.5, z), 0.045, 0.045, CORD, 5)
+    // and the pegs that carry the float
+    for (const side of [-1, 1]) stick(v3(bx + side * 0.09, 0.36 + floatLift, 1.48), v3(bx - side * 0.02, 0.02 + floatLift, 1.55), 0.016, 0.014, POLE_DARK, 4)
+  }
+  const ama: THREE.Vector3[] = []
+  for (let i = 0; i <= 4; i++) {
+    const t = -1 + i / 2
+    ama.push(v3(t * 1.95, -0.015 + floatLift + 0.14 * Math.pow(Math.abs(t), 2.5), 1.55))
+  }
+  for (let k = 0; k + 1 < ama.length; k++) {
+    const r0 = k === 0 ? 0.03 : 0.085
+    const r1 = k === 3 ? 0.03 : 0.085
+    stick(ama[k], ama[k + 1], r0, r1, grain(POLE_PALE, POLE, k), rich ? 6 : 5, true)
+  }
+  // Thwarts, and a paddle left in her
+  for (const tx of [-0.5, 0.7]) stick(v3(tx, 0.37, -0.2), v3(tx, 0.37, 0.2), 0.03, 0.03, POLE, 4, true)
+  if (paddle) buildPaddle(out, v3(1.5, 0.52, -0.05), v3(-0.05, 0.3, 0.06), 9, rich)
+}
+
 export function createCamp(o: CampOptions): Camp {
   const { island, places, lowPower } = o
   const rich = !lowPower
@@ -446,12 +571,6 @@ export function createCamp(o: CampOptions): Camp {
     nrm.set(G(x - e, z) - G(x + e, z), 2 * e, G(x, z - e) - G(x, z + e)).normalize()
     return out.setFromUnitVectors(UP, nrm).multiply(qb.setFromAxisAngle(UP, turn))
   }
-  const grain =
-    (base: THREE.Color, dark: THREE.Color, seed: number, cut = CUT): Painter =>
-    (p, n, c) => {
-      if (Math.abs(n.y) > 0.9) c.copy(cut)
-      else c.copy(base).lerp(dark, 0.5 + 0.5 * Math.sin(Math.atan2(p.x, p.z) * 3 + p.y * 2.3 + seed))
-    }
   const stick = (
     b: Batch,
     from: THREE.Vector3,
@@ -462,25 +581,7 @@ export function createCamp(o: CampOptions): Camp {
     sides = SIDES,
     capped = false,
   ) => b.add(pole(from, to, r0, r1, sides, colour, capped))
-  /** A flat piece that must face away from (or toward) a point, whatever order its corners came in. */
-  const facing = (
-    b: Batch,
-    a: THREE.Vector3,
-    bb: THREE.Vector3,
-    c: THREE.Vector3,
-    d: THREE.Vector3,
-    from: THREE.Vector3,
-    away: boolean,
-    colour: THREE.Color,
-    colourTop?: THREE.Color,
-  ) => {
-    nrm.subVectors(bb, a).cross(tone3.subVectors(d, a))
-    mid.copy(a).add(bb).add(c).add(d).multiplyScalar(0.25).sub(from)
-    if (nrm.dot(mid) > 0 === away) b.quad(a, bb, c, d, colour, undefined, colourTop)
-    else b.quad(bb, a, d, c, colour, undefined, colourTop)
-  }
-  const tone3 = new THREE.Vector3()
-  const mid = new THREE.Vector3()
+  const paddle = (b: Batch, from: THREE.Vector3, to: THREE.Vector3, seed: number) => buildPaddle(b, from, to, seed, rich)
 
   const [thHead, thFoot] = band(THATCH)
   const [wvHead, wvFoot] = band(WEAVE)
@@ -846,19 +947,6 @@ export function createCamp(o: CampOptions): Camp {
     }
   }
   /** A paddle: a shaft and a leaf-shaped blade. `from` is the grip. */
-  const paddle = (b: Batch, from: THREE.Vector3, to: THREE.Vector3, seed: number) => {
-    const dir = tone3.subVectors(to, from)
-    const len = dir.length()
-    dir.normalize()
-    const neck = from.clone().addScaledVector(dir, len * 0.62)
-    stick(b, from, neck, 0.019, 0.017, grain(POLE, POLE_DARK, seed), 5, true)
-    const blade = stripBasic(new THREE.SphereGeometry(1, rich ? 6 : 4, rich ? 3 : 2))
-    place(blade, 0, 0, 0, undefined, 0.085, len * 0.2, 0.012)
-    q.setFromUnitVectors(UP, dir)
-    const c = neck.clone().addScaledVector(dir, len * 0.19)
-    b.add(place(blade, c.x, c.y, c.z, q), tone.copy(POLE).lerp(POLE_PALE, 0.4))
-  }
-
   // —— the two houses ——
   type House = { x: number; z: number; top: number; L: number; D: number; matrix: THREE.Matrix4; roof: Roof }
   const house = (id: string, label: string, u0: number, s0: number, L: number, D: number, plate: number, seed: number, reach: number): House => {
@@ -1181,7 +1269,7 @@ export function createCamp(o: CampOptions): Camp {
       const foot = v3(Math.cos(a) * 0.98, G(Math.cos(a) * 0.98, Math.sin(a) * 0.98) - 0.05, Math.sin(a) * 0.98)
       const head = v3(Math.cos(a) * 0.36, G(0, 0) + 0.72, Math.sin(a) * 0.36)
       hearth.add(pole(foot, head, 0.014, 0.01, 4, POLE_DARK))
-      const lean = tone3.subVectors(foot, head).normalize().clone()
+      const lean = foot.clone().sub(head).normalize()
       fish(hearth, head.clone().addScaledVector(lean, -0.04), 0.3, a, 150 + i, lean.negate())
     }
 
@@ -1414,68 +1502,7 @@ export function createCamp(o: CampOptions): Camp {
     Z.addScaledVector(X, -Z.dot(X)).normalize()
     const Y = new THREE.Vector3().crossVectors(Z, X)
     const hullM = new THREE.Matrix4().makeBasis(X, Y, Z).setPosition(centre.x, centre.y + 0.1, centre.z)
-    farSolid.within(hullM, () => {
-      const half = 2.75
-      const n = rich ? 11 : 8
-      const th = 0.03
-      type Section = { outer: THREE.Vector3[]; inner: THREE.Vector3[] }
-      const sections: Section[] = []
-      for (let i = 0; i < n; i++) {
-        const t = -1 + (2 * i) / (n - 1)
-        const x = t * half
-        const at = Math.abs(t)
-        const b = 0.25 * Math.pow(Math.max(0, 1 - Math.pow(at, 2.4)), 0.55) + 0.012
-        const keel = 0.2 * Math.pow(at, 3)
-        const sheer = 0.45 + 0.17 * Math.pow(at, 2.6)
-        const bi = Math.max(0.004, b - th)
-        const outer = [-1, -0.92, -0.52, 0, 0.52, 0.92, 1].map((k, j) => {
-          const y = j === 0 || j === 6 ? sheer : j === 1 || j === 5 ? keel + (sheer - keel) * 0.45 : j === 3 ? keel : keel + 0.055
-          return v3(x, y, k * b)
-        })
-        const inner = [-1, -0.9, -0.48, 0, 0.48, 0.9, 1].map((k, j) => {
-          const y = j === 0 || j === 6 ? sheer : j === 1 || j === 5 ? keel + 0.05 + (sheer - keel) * 0.45 : j === 3 ? keel + 0.07 : keel + 0.1
-          return v3(x * 0.985, Math.min(sheer, y), k * bi)
-        })
-        sections.push({ outer, inner })
-      }
-      for (let i = 0; i + 1 < n; i++) {
-        const a = sections[i]
-        const b = sections[i + 1]
-        const heart = v3((a.outer[3].x + b.outer[3].x) / 2, (a.outer[3].y + a.outer[0].y) / 2 + 0.05, 0)
-        for (let k = 0; k < 6; k++) {
-          // Dark oiled sides, an ochre strake under the gunwale, worn pale along the keel where she is dragged
-          const girth = (j: number) => (j === 0 || j === 6 ? HULL_RAIL : j === 3 ? HULL_WORN : j === 2 || j === 4 ? HULL_MID : HULL)
-          facing(farSolid, a.outer[k], b.outer[k], b.outer[k + 1], a.outer[k + 1], heart, true, girth(k), girth(k + 1))
-          facing(farSolid, a.inner[k], b.inner[k], b.inner[k + 1], a.inner[k + 1], heart, false, HULL_IN)
-        }
-        // The gunwales
-        const below = v3(heart.x, -1, 0)
-        facing(farSolid, a.outer[0], b.outer[0], b.inner[0], a.inner[0], below, true, POST_DARK)
-        facing(farSolid, a.outer[6], b.outer[6], b.inner[6], a.inner[6], below, true, POST_DARK)
-      }
-      // Two booms lashed across her, arching out to the float
-      for (const bx of [-0.95, 0.95]) {
-        const pts = [v3(bx, 0.49, -0.34), v3(bx, 0.53, 0.5), v3(bx, 0.44, 1.15), v3(bx, 0.3, 1.52)]
-        for (let k = 0; k + 1 < pts.length; k++) stick(farSolid, pts[k], pts[k + 1], 0.032, 0.03, grain(POLE, POLE_DARK, bx + k), 5, k === 0)
-        // Sennit where each boom crosses a gunwale
-        if (rich) for (const z of [-0.26, 0.26]) stick(farSolid, v3(bx - 0.05, 0.5, z), v3(bx + 0.05, 0.5, z), 0.045, 0.045, CORD, 5)
-        // and the pegs that carry the float
-        for (const side of [-1, 1]) stick(farSolid, v3(bx + side * 0.09, 0.36, 1.48), v3(bx - side * 0.02, 0.02, 1.55), 0.016, 0.014, POLE_DARK, 4)
-      }
-      const ama: THREE.Vector3[] = []
-      for (let i = 0; i <= 4; i++) {
-        const t = -1 + i / 2
-        ama.push(v3(t * 1.95, -0.015 + 0.14 * Math.pow(Math.abs(t), 2.5), 1.55))
-      }
-      for (let k = 0; k + 1 < ama.length; k++) {
-        const r0 = k === 0 ? 0.03 : 0.085
-        const r1 = k === 3 ? 0.03 : 0.085
-        stick(farSolid, ama[k], ama[k + 1], r0, r1, grain(POLE_PALE, POLE, k), rich ? 6 : 5, true)
-      }
-      // Thwarts, and a paddle left in her
-      for (const tx of [-0.5, 0.7]) stick(farSolid, v3(tx, 0.37, -0.2), v3(tx, 0.37, 0.2), 0.03, 0.03, POLE, 4, true)
-      paddle(farSolid, v3(1.5, 0.52, -0.05), v3(-0.05, 0.3, 0.06), 9)
-    })
+    farSolid.within(hullM, () => buildOutrigger(farSolid, rich))
     // The logs she is rolled up the beach on
     for (const d of [-1.3, 0.9]) {
       const x = cx + upX * d

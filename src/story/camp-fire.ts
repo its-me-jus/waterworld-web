@@ -9,11 +9,37 @@ import * as THREE from 'three'
  *             back and never repeats the same tongue twice
  *  - sparks   a slow drift, plus fast streaks dislodged by the elder's staff
  *  - steam    pale puffs that only show when rain is falling on hot stone
+ *  - smoke    thick rolls of it, for a few seconds after wet money goes on
  *  - glow     the air round the fire lit by it, after dark
  *
  * Nothing here is a light. The one PointLight the camp has lives in
  * cash-bag.ts and is never added, removed or hidden.
  */
+
+const smooth = (x: number, a: number, b: number) => {
+  const k = Math.min(1, Math.max(0, (x - a) / (b - a)))
+  return k * k * (3 - 2 * k)
+}
+/** Seconds until a fire that has been fed money is itself again. */
+export const FED_FOR = 7
+/** Wet money on a fire, `age` seconds in: it goes up with a whoof... */
+export const fedFlash = (age: number) => smooth(age, 0, 0.16) * Math.exp(-1.8 * Math.max(0, age - 0.42))
+/** ...and then it lies there and sulks, until the wood gets the better of it. */
+export const fedSulk = (age: number) => smooth(age, 1, 1.9) * (1 - smooth(age, 3.4, 5.6))
+
+/**
+ * An ending may take the fire over for its length (finale-fire.ts). It is asked
+ * last in the frame, once the camp has set the flames and the light, so what it
+ * says is what is drawn. Null the rest of the time.
+ */
+export const fireTaken: { by: ((t: number) => void) | null } = { by: null }
+
+/** Something has gone on the fire. `size` 1 is one wad. The flames do the rest by the clock they are drawn with. */
+export function feedFlames(flames: THREE.Object3D, t: number, size: number) {
+  const { uniforms } = (flames as THREE.Mesh).material as THREE.ShaderMaterial
+  uniforms.uFedAt.value = t
+  uniforms.uFed.value = size
+}
 
 const vertex = /* glsl */ `
   attribute vec2 aCorner;
@@ -24,6 +50,8 @@ const vertex = /* glsl */ `
   uniform float uStorm;
   uniform float uSparks;
   uniform float uBurstAge;
+  uniform float uFedAt;
+  uniform float uFed;
   uniform vec2 uWind;
   varying vec2 vUv;
   varying vec4 vSeed;
@@ -50,6 +78,24 @@ const vertex = /* glsl */ `
       world.xz += uWind * up * up * h * (0.1 + uStorm * 0.4);
       // Cards behind the first sit a little back and to the side, so the fire has depth
       world += normalize(vec3(toEye.x, 0.0, toEye.z)) * aSeed.z;
+    } else if (aKind > 4.5) {
+      // Smoke: roll after roll of it out of the pit, up through the hole in the thatch and off with the wind
+      float life = 2.7 + aSeed.x * 0.9;
+      float seconds = uTime - uFedAt - 0.22 - aSeed.y * 2.6;
+      float age = seconds / life;
+      vLife = age;
+      if (age <= 0.0 || age >= 1.0) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+      }
+      float a = aSeed.w * 6.283;
+      float out1 = 0.07 + 0.2 * age;
+      world.xz += vec2(cos(a), sin(a)) * out1 + vec2(sin(seconds * 1.7 + a), cos(seconds * 1.4 + a)) * 0.13 * age;
+      world.xz += uWind * age * age * (0.45 + uStorm * 0.5);
+      world.y += 0.2 + seconds * (0.95 + 0.4 * aSeed.z) + 0.12 * seconds * seconds;
+      float size = (0.24 + 0.4 * smoothstep(0.0, 0.35, age) + 0.34 * age) * (0.8 + 0.2 * uFed);
+      vec3 upv = normalize(cross(toEye, right));
+      world += (right * aCorner.x + upv * aCorner.y) * size;
     } else if (aKind > 3.5) {
       // One spray per stroke. Hot splinters scatter as the log rolls,
       // lose their initial speed to drag, then ride the updraft.
@@ -121,6 +167,7 @@ const fragment = /* glsl */ `
   uniform float uNight;
   uniform float uStorm;
   uniform float uFlicker;
+  uniform float uFlash;
   varying vec2 vUv;
   varying vec4 vSeed;
   varying float vKind;
@@ -186,6 +233,23 @@ const fragment = /* glsl */ `
       // after dark it is light and nothing else
       float cover = a * mix(0.62, 0.22, uNight) * uStrength;
       gl_FragColor = vec4(col * bright * a, cover);
+    } else if (vKind > 4.5) {
+      // —— smoke off wet paper ——
+      vec2 p = vUv * 2.0 - 1.0;
+      float n = vnoise(vUv * 2.7 + vSeed.xw * 19.0 - vec2(0.0, uTime * 0.45)) * 0.55
+        + vnoise(vUv * 6.3 - vSeed.wx * 23.0 - vec2(0.0, uTime * 0.8)) * 0.3
+        + vnoise(vUv * 13.0 + vSeed.xw * 31.0) * 0.15;
+      // Rolled up tight, with an edge to it: paper smoke is thick stuff
+      float shape = 1.0 - smoothstep(0.34, 0.72, dot(p, p) * 0.85 + (n - 0.5) * 1.5);
+      shape *= 1.0 - smoothstep(0.62, 1.0, dot(p, p));
+      float a = shape * smoothstep(0.0, 0.05, vLife) * (1.0 - smoothstep(0.4, 1.0, vLife)) * 0.74;
+      if (a < 0.004) discard;
+      // Yellow-grey and lit from above by day. After dark the fire under it does the lighting, as far up as it reaches
+      vec3 day = mix(vec3(0.115, 0.105, 0.09), vec3(0.52, 0.5, 0.43), smoothstep(0.2, 0.85, vUv.y * 0.55 + (1.0 - n) * 0.55));
+      vec3 col = mix(day, vec3(0.035, 0.034, 0.042), uNight);
+      float under = (1.0 - vUv.y * 0.75) * (1.0 - smoothstep(0.0, 0.55, vLife));
+      col += vec3(1.0, 0.36, 0.09) * under * (0.12 + 0.2 * uNight + 0.7 * uFlash) * uFlicker;
+      gl_FragColor = vec4(col * a, a);
     } else if (vKind < 1.5 || vKind > 3.5) {
       // —— a spark ——
       vec2 p = vUv * 2.0 - 1.0;
@@ -260,6 +324,9 @@ export function createCampFlames(lowPower: boolean): CampFlames {
     }
     index.push(base, base + 1, base + 2, base, base + 2, base + 3)
   }
+  // Smoke first, so the flames always show in front of it
+  const puffs = lowPower ? 13 : 20
+  for (let i = 0; i < puffs; i++) card(5, rand(), i / puffs, rand(), rand())
   // Flame cards: width, height, how far behind the first, and a seed of their own.
   // The back ones are drawn first so the front one lies over them.
   card(0, 0.95, 1.05, -0.16, 0.71, 0.14, 0.06, 0)
@@ -280,8 +347,8 @@ export function createCampFlames(lowPower: boolean): CampFlames {
   geo.setAttribute('aSeed', new THREE.Float32BufferAttribute(seeds, 4))
   geo.setAttribute('aKind', new THREE.Float32BufferAttribute(kinds, 1))
   geo.setIndex(index)
-  // Everything is placed in the shader: these bounds hold the tallest flame, the sparks' whole flight and the glow
-  geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 2, 0), 5.5)
+  // Everything is placed in the shader: these bounds hold the tallest flame, the sparks' whole flight, the smoke and the glow
+  geo.boundingSphere = new THREE.Sphere(new THREE.Vector3(0, 3, 0), 6.5)
 
   const uniforms = {
     uTime: { value: 0 },
@@ -292,6 +359,9 @@ export function createCampFlames(lowPower: boolean): CampFlames {
     uFlicker: { value: 1 },
     uSparks: { value: 0.3 },
     uBurstAge: { value: 2 },
+    uFedAt: { value: -1000 },
+    uFed: { value: 1 },
+    uFlash: { value: 0 },
     uWind: { value: new THREE.Vector2(Math.cos(WIND_HEADING), Math.sin(WIND_HEADING)) },
   }
   const material = new THREE.ShaderMaterial({
@@ -317,15 +387,20 @@ export function createCampFlames(lowPower: boolean): CampFlames {
   mesh.renderOrder = 2
 
   function update(t: number, strength: number, night: number, storm: number, flicker: number, heat: number, burstAge: number) {
+    const fed = Math.max(0, t - uniforms.uFedAt.value)
+    const flash = fedFlash(fed) * uniforms.uFed.value
+    const sulk = fedSulk(fed)
     uniforms.uTime.value = t
-    uniforms.uStrength.value = strength * (1 + heat * 0.22)
-    uniforms.uBurstAge.value = burstAge
+    uniforms.uFlash.value = flash
+    uniforms.uStrength.value = strength * (1 + heat * 0.22 + flash * 0.3) * (1 - 0.3 * sulk)
+    uniforms.uBurstAge.value = Math.min(burstAge, fed)
     // Low over its embers by day, standing up after dark; rain beats it down
-    uniforms.uHeight.value = (0.63 + 0.32 * night + heat * 0.46) * (1 - 0.22 * storm) * (0.92 + 0.08 * flicker)
+    uniforms.uHeight.value = (0.63 + 0.32 * night + heat * 0.46) * (1 - 0.22 * storm) * (0.92 + 0.08 * flicker) *
+      (1 - 0.42 * sulk) + 0.9 * flash
     uniforms.uNight.value = night
     uniforms.uStorm.value = storm
     uniforms.uFlicker.value = flicker
-    uniforms.uSparks.value = (0.25 + 0.75 * night) * (1 - 0.45 * storm) + 0.3 * heat
+    uniforms.uSparks.value = (0.25 + 0.75 * night) * (1 - 0.45 * storm) + 0.3 * heat + 0.9 * flash
   }
 
   return { mesh, update, triangles: index.length / 3 }

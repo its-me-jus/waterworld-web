@@ -286,23 +286,28 @@ float waterDepth(vec3 p) {
   return mix(100.0, p.y - floorY, inside.x * inside.y * step(0.001, uSeabedRange.y));
 }
 
-// A filtered grid curves between its four corners, while the visible sand
-// is made of planes. Subtract the bilinear cross term inside each triangle
-// so foam and the clear edge follow the exact diagonal drawn by coastmesh.
-float tidalCorrection(vec2 p) {
+// The visible sand is made of planes, while a filtered grid curves between
+// its four corners, and the chip blends those corners in only 256 steps a cell
+// (3 to 4 cm on this grid): close up, that drew the foam as a lattice of little
+// squares. Up close, blend the corners here in full precision and take out the
+// bilinear cross term inside each triangle, so foam and the clear edge follow
+// the exact diagonal drawn by coastmesh. Returns the depth over that sand.
+float tidalDepth(vec2 p, float level, float sampled) {
   vec2 uv = (p - uSeabedRect.xy) * uSeabedRect.zw;
   ivec2 size = textureSize(uSeabed, 0);
   vec2 xy = uv * vec2(size) - .5;
   ivec2 c = ivec2(floor(xy));
-  if (any(lessThan(c, ivec2(0))) || any(greaterThanEqual(c, size - 1))) return 0.;
+  if (any(lessThan(c, ivec2(0))) || any(greaterThanEqual(c, size - 1))) return sampled;
   float h00 = texelFetch(uSeabed, c, 0).r;
   float h10 = texelFetch(uSeabed, c + ivec2(1,0), 0).r;
   float h01 = texelFetch(uSeabed, c + ivec2(0,1), 0).r;
   float h11 = texelFetch(uSeabed, c + ivec2(1,1), 0).r;
+  vec2 g = xy - vec2(c);
   vec2 f = fract(xy * uTidalSteps);
   vec2 b = 1.0 - f;
   float factor = min(f.x * f.y, b.x * b.y) / (uTidalSteps * uTidalSteps);
-  return (h00 - h01 - h10 + h11) * uSeabedRange.y * factor;
+  float bed = mix(mix(h00, h10, g.x), mix(h01, h11, g.x), g.y) - (h00 - h01 - h10 + h11) * factor;
+  return level - (uSeabedRange.x + bed * uSeabedRange.y);
 }
 
 // GGX specular — gives tight sun glitter instead of a plastic blob
@@ -438,7 +443,7 @@ void main() {
   float hasBed = step(0.001, uSeabedRange.y);
   float nearBeach = 1.0 - smoothstep(18.0, 62.0, dist);
   if (nearBeach > 0.0 && depthW < 2.0 && hasBed > 0.0) {
-    depthW += tidalCorrection(seaPos) * nearBeach * (1.0 - smoothstep(1., 2., depthW));
+    depthW = mix(depthW, tidalDepth(seaPos, vWorldPos.y, depthW), nearBeach * (1.0 - smoothstep(1., 2., depthW)));
   }
 
   // Reuse the swash texture for the tiny eddies at a footfall.

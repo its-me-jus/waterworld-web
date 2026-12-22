@@ -1,14 +1,18 @@
 import './interaction-ui.css'
-import type { EndingId, HeldItem, NpcAction, NpcAiDecision, NpcId, PlayerGesture } from './contract.ts'
+import type { EndingId, HeldItem, NpcAction, NpcAiDecision, NpcId, PlayerGesture, StoryState } from './contract.ts'
 import type { NpcBrain } from './npc-brain.ts'
 import type { StoryManager } from './story-state.ts'
+import { currentLead, type Lead } from './lead.ts'
+import { atEase, canBurnWad, WAD, warmed } from './progress.ts'
+import { createWaysOff, ENDING_IDS } from './ways-off.ts'
 import type { NpcInfo } from '../tribe/types'
 
 type Salvage = Extract<HeldItem, 'spear' | 'salvage_compass' | 'salvage_flare' | 'radio_battery'>
 export type InteractionContext =
   | { kind: 'npc'; npcId: NpcId; routine?: NpcInfo['routine']; talaPresent?: boolean; trespassing?: boolean; /** Spear up, stalking or charging right now. Only changes the panel's posture. */ hostile?: boolean }
   | { kind: 'salvage'; item: Salvage }
-  | { kind: 'cave' | 'campfire' | 'escape' | 'dropped_bag' | 'totem' }
+  | { kind: 'cave' | 'campfire' | 'dropped_bag' | 'totem' }
+  | { kind: 'escape'; /** The canoe is at the cove. The radio is on the wreck, and can be heard from both. */ at: 'cove' | 'wreck' }
 
 export type InteractionOptions = {
   story: StoryManager
@@ -17,6 +21,8 @@ export type InteractionOptions = {
   /** Apply the decision to the simulation. Call ui.capture() when a chase catches the player. */
   onDecision?: (decision: NpcAiDecision, gesture?: PlayerGesture) => void
   onWorldAction?: (context: InteractionContext) => void
+  /** Play the ending out in the world, then call done to bring up the card. Left out, the card comes straight up. */
+  onEnding?: (id: EndingId, done: () => void) => void
   onWashAshore: () => void
   onFreshDrop: () => void
 }
@@ -39,14 +45,29 @@ const items: Record<HeldItem, string> = {
 }
 const statusTags = { carried: 'Soggy duffel', dropped: 'Duffel dropped', stashed_caves: 'Stashed in caves' }
 const endings = {
-  smart_escape: ['Passage at first light', 'Take the passage', 'Tala checks the compass twice. Oru pushes the boat out. For once, Vince has nothing to add.'],
+  smart_escape: ['Passage at first light', 'Take the passage', 'Tala checks the compass twice. Oru pushes the boat out. Somewhere past the reef, Vince finally stops talking.'],
   stealth_heist: ['The quiet withdrawal', 'Slip away with the haul', 'The reef radio coughs up a rendezvous. Your retirement fund smells permanently of low tide.'],
-  burn_the_bag: ['A very expensive signal', 'Burn the duffel', 'The wet bills finally catch. Offshore, a boat turns. Vince asks if smoke damage is tax deductible.'],
+  burn_the_bag: ['A very expensive signal', 'Burn the duffel, flare and all', 'With the flare in it, the wet money finally catches. Offshore, a boat turns. Vince asks if smoke damage is tax deductible.'],
 } satisfies Record<EndingId, [string, string, string]>
+/** Ways off nobody has found yet: enough to itch, not enough to follow. */
+const rumours: Record<EndingId, string> = {
+  smart_escape: 'Somebody here has a boat, and standards…',
+  stealth_heist: 'The post, the caves, a radio. Almost a sentence…',
+  burn_the_bag: 'It is warm, it costs everything, and a camp fire alone will not do it…',
+}
+const times = ['Never', 'Once', 'Twice']
 const gestures: [PlayerGesture, string][] = [
   ['empty_hands', 'Empty hands'], ['crouch', 'Kneel'], ['back_away', 'Back away'],
   ['offer_cash', 'Flash $10k'], ['offer_item', 'Offer item'],
 ]
+/** What the camp fire makes of ten thousand dollars. Written for the moment before the wad goes on. */
+function burnt(s: StoryState) {
+  const flare = s.flags.salvagedFlare
+  if (s.cashAmount < 2 * WAD) return 'Your last wad hisses, smokes and goes out. It wants company' + (flare ? '.' : ', and something hotter.')
+  if (s.flags.burnedCash) return flare ? 'A very short-lived investment.' : 'Another short-lived investment. It still only smoulders.'
+  return flare ? 'It flashes, smokes and sulks. Too wet to burn alone. The flare would not have that problem.'
+    : 'It flashes, smokes and sulks. Too wet. A ship’s flare would do it. There is one on the Wanderer’s rock, by the mast far out past the reef.'
+}
 /** Beats that put the whole encounter on edge, whoever it is with. */
 const edgy: readonly NpcAction[] = ['warn', 'stalk', 'attack_chase']
 /** Words an islander says aloud inside a line of narration. Only Tala has any. */
@@ -129,7 +150,11 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
   const notesLabel = make('span', 'ww-notes-label', 'Field notes')
   const spent = make('span', 'ww-heist-spent')
   spent.setAttribute('aria-hidden', 'true')
-  notesToggle.append(cash, notesLabel, tag, held, spent)
+  // Something new to go on: a small light on the toggle until the notes are opened. Nothing in the world points at anything.
+  const news = make('span', 'ww-news')
+  news.setAttribute('aria-hidden', 'true')
+  news.hidden = true
+  notesToggle.append(cash, notesLabel, tag, held, spent, news)
 
   // Their words sit above them, your replies low on the left, your hands low on the right.
   const dock = make('section', 'ww-dock')
@@ -198,6 +223,8 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
     if (el.open || disposed) return
     if (document.pointerLockElement) document.exitPointerLock()
     el.showModal()
+    // With a keyboard you came here to type. On a phone the microphone comes first, and typing is a tap away.
+    if (el === speech && !matchMedia('(pointer: coarse)').matches) words.focus()
   }
 
   const notes = panel('Field notes')
@@ -207,7 +234,25 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
   notesToggle.onclick = () => {
     renderNotes()
     openDialog(notes)
+    notes.scrollTop = 0
+    checkLead()
     notesToggle.setAttribute('aria-expanded', String(notes.open))
+  }
+  const waysOff = createWaysOff()
+  let leadKey = '', readKey = ''
+  const leadNow = () => currentLead({ ...story.getState(), ending: null }, waysOff.found())
+  function checkLead() {
+    const now = leadNow()
+    const key = [now.id, now.second?.id, now.third?.id].join(' ')
+    if (notes.open) readKey = key
+    if (key !== leadKey || news.hidden !== (key === readKey)) {
+      leadKey = key
+      // Taken out and put back, so its one pulse plays again for each new lead
+      news.hidden = true
+      if (key !== readKey) { void news.offsetWidth; news.hidden = false }
+    }
+    const reading = 'Field notes' + (news.hidden ? '' : ' · something new') + ' · ' + [cash.textContent, tag.textContent, held.textContent].join(' · ')
+    if (notesToggle.getAttribute('aria-label') !== reading) notesToggle.setAttribute('aria-label', reading)
   }
   notes.onclose = () => notesToggle.setAttribute('aria-expanded', 'false')
 
@@ -215,12 +260,22 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
     const r = story.getState().relationships[npc]
     if (r.suspicion >= 7) return ['hot', 'On edge']
     if (r.suspicion >= 4 || r.trust < 0) return ['wary', 'Guarded']
-    if (r.trust >= 4) return ['warm', 'At ease']
+    if (atEase(story.getState(), npc)) return ['warm', 'At ease']
     return ['neutral', 'Watching']
   }
   function renderNotes() {
     const s = story.getState()
     const focusedItem = (document.activeElement as HTMLElement | null)?.dataset.heldItem
+    const now = leadNow()
+    const way = (line: Lead, cls: string) => {
+      const el = make('div', cls)
+      el.append(make('strong', '', line.title), make('p', '', line.text))
+      return el
+    }
+    const top = make('div', 'ww-lead')
+    top.append(way(now, 'ww-lead-first'))
+    const others = [now.second, now.third].filter(line => line !== undefined)
+    if (others.length) top.append(make('h3', '', others.length > 1 ? 'Other ways out' : 'Another way out'), ...others.map(line => way(line, 'ww-lead-other')))
     const people = make('section')
     people.append(make('h3', '', 'The islanders'))
     for (const id of ['kael', 'tala', 'oru'] as const) {
@@ -244,7 +299,7 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
       equipment.append(b)
     }
     pack.append(equipment)
-    notesBody.replaceChildren(people, pack)
+    notesBody.replaceChildren(top, people, pack)
     if (s.gossip.length) {
       const section = make('section'), list = make('ul')
       section.append(make('h3', '', 'Word around camp'), list)
@@ -319,11 +374,18 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
 
   const outcome = panel('Wash ashore', false)
   outcome.classList.add('ww-ending')
-  const summary = make('p'), outcomeActions = make('div', 'ww-outcome-actions')
+  const summary = make('p', 'ww-ending-line'), ledger = make('dl', 'ww-ledger'), ways = make('section', 'ww-ways')
+  const outcomeActions = make('div', 'ww-outcome-actions')
   outcome.addEventListener('cancel', e => e.preventDefault())
+  // A browser lets a few Escapes (or Back on a phone) through all the same. Behind the card nothing answers, so it comes back.
+  outcome.addEventListener('close', () => { if (activeOutcome && !disposed) outcome.showModal() })
+  // Enter held down to wave a scene past must not press the card's first button as well
+  outcome.addEventListener('keydown', e => { if (e.repeat && (e.code === 'Enter' || e.code === 'NumpadEnter')) e.preventDefault() })
   function leaveOutcome(fresh: boolean) {
     if (!activeOutcome) return
     activeOutcome = null
+    // A new run starts its notes on a clean page
+    if (fresh) readKey = ''
     setContext(null)
     outcome.close()
     if (fresh) { story.reset(); options.onFreshDrop() }
@@ -336,19 +398,51 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
   }
   outcomeActions.append(way('Wash up on the cove', 'Keep progress', () => leaveOutcome(false)),
     way('Fresh parachute drop', 'Reset', () => leaveOutcome(true)))
-  outcome.append(summary, outcomeActions)
+  outcome.append(summary, ledger, ways, outcomeActions)
+  /** What this run came to, read straight off the story. */
+  function renderLedger(id: EndingId) {
+    const s = story.getState()
+    const friends = (['tala', 'oru', 'kael'] as const).filter(who => warmed(s, who)).map(who => names[who])
+    const last = friends.pop()
+    const left = s.bagState !== 'carried' && s.cashAmount > 0
+    const facts: [string, string][] = [
+      [left ? 'Money left behind' : 'Money left', money.format(s.cashAmount)],
+      ['Caught', times[s.flags.timesCaptured] ?? s.flags.timesCaptured + ' times'],
+      ['Warmed to you', last ? (friends.length ? friends.join(', ') + ' and ' : '') + last : 'Nobody'],
+    ]
+    ledger.replaceChildren(...facts.map(([name, value]) => {
+      const row = make('div')
+      row.append(make('dt', '', name), make('dd', '', value))
+      return row
+    }))
+    const found = waysOff.found()
+    const list = make('ul')
+    for (const way of ENDING_IDS) {
+      const known = found.includes(way)
+      const item = make('li', known ? 'is-found' : '', known ? endings[way][0] : rumours[way])
+      if (way === id) item.setAttribute('aria-current', 'true')
+      list.append(item)
+    }
+    ways.replaceChildren(make('h3', '', 'Ways off the island: ' + found.length + ' of ' + ENDING_IDS.length), list)
+  }
   function showOutcome(id: EndingId | 'captured') {
     if (activeOutcome || disposed) return
     pending?.abort()
     activeOutcome = id
     for (const modal of [notes, speech]) if (modal.open) modal.close()
+    const { bagState, cashAmount } = story.getState()
     const [name, , copy] = id === 'captured'
-      ? ['Back in the wash', '', 'Salt in your cuffs. Sand in the zipper. The tide has charged a handling fee.']
+      ? ['Back in the wash', '', bagState !== 'carried' ? 'Kael walks you into the sea up to the neck, and lets go. The bag was somewhere else, and missed all of it.'
+        : cashAmount > WAD ? 'Kael walks you into the sea up to the neck, and lets go. The tide keeps $10,000 for handling.'
+          : 'Kael walks you into the sea up to the neck, and lets go. The tide looks in the bag and feels sorry for you.']
       : endings[id]
+    ledger.hidden = ways.hidden = id === 'captured'
+    if (id !== 'captured') { waysOff.add(id); renderLedger(id) }
     outcome.querySelector('h2')!.textContent = name
     outcome.setAttribute('aria-label', name)
     summary.textContent = copy
     openDialog(outcome)
+    outcome.scrollTop = 0
   }
   function capture() {
     if (disposed || activeOutcome) return
@@ -359,18 +453,21 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
   /** What the player just did, kept lit while the islander makes up their mind. */
   type Sent = { ack: string; el: Element | null }
   let sent: Sent | null = null
+  /** The turn being waited for is a question, not a gesture. */
+  let asked = false
   async function takeTurn(input: { gesture?: PlayerGesture; say?: string }, from?: Sent) {
     if (context?.kind !== 'npc' || activeOutcome || pending || (input.say && !canSpeak())) return
     const current = context
     const controller = new AbortController()
     pending = controller
+    asked = !!input.say
     sent = from ?? { ack: input.say ? '“' + input.say + '”' : '', el: null }
     notice = ''
     renderDock()
     try {
       if (input.gesture) options.onGesture?.(input.gesture, current.npcId)
       const decision = await brain.turn(current.npcId, {
-        ...input, talaPresent: current.talaPresent, trespassing: current.trespassing,
+        ...input, talaPresent: current.talaPresent, trespassing: current.trespassing, routine: current.routine,
       }, controller.signal)
       if (controller.signal.aborted) return
       lastTurn = decision
@@ -478,6 +575,9 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
       if (lastTurn?.translationHint && npcId === 'oru' && speaks) hint = lastTurn.translationHint
       for (const c of lastTurn?.suggestedChoices ?? []) {
         if ((!c.gesture && !c.say) || (c.say && !speaks)) continue
+        // The offer may have gone stale since it was made: nothing in hand, no bag to drop
+        if (c.gesture === 'offer_item' && s.heldItem === 'none') continue
+        if ((c.gesture === 'drop_bag' || c.gesture === 'offer_cash') && s.bagState !== 'carried') continue
         replies.push(c)
       }
       if (speaks) replies.push({ label: 'Speak / ask', opens: true })
@@ -501,7 +601,7 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
         actions.push(worldAction(recovered ? 'Recovered' : 'Take ' + items[item].toLowerCase(),
           () => story.acquire(item), items[item] + ' in hand.', recovered))
       } else if (context.kind === 'totem') {
-        put(title, 'Carved totem')
+        put(title, 'Carved post')
         actions.push(worldAction(s.flags.foundTotem ? 'Markings recorded' : 'Study the markings', () => {
           story.discover('foundTotem')
           return story.getState().flags.foundTotem
@@ -515,14 +615,27 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
         actions.push(worldAction('Pick up duffel', () => story.retrieveBag(), 'Duffel in hand.', s.bagState !== 'dropped'))
       } else if (context.kind === 'campfire') {
         put(title, 'Campfire')
-        actions.push(worldAction('Burn $10k', () => story.burnCash(), 'A very short-lived investment.', s.cashAmount < 10_000 || s.bagState !== 'carried'))
-      } else {
+        if (s.flags.burnedCash && s.bagState === 'carried') {
+          line = s.flags.salvagedFlare ? 'The fire, the bag and the flare. It would be a very short meeting.'
+            : 'Wet money only smoulders. A ship’s flare would do it. There is one on the Wanderer’s rock, by the mast far out past the reef.'
+        }
+        actions.push(worldAction('Burn $10k', () => story.burnCash(), burnt(s), !canBurnWad(s)))
+      } else if (context.kind === 'escape') {
         put(title, 'Reef passage')
-        line = 'Beyond the breakers lies open water.'
+        // What is waiting here, if anything is
+        const open = story.availableEndings()
+        const canoe = context.at === 'cove' && open.includes('smart_escape'), quiet = open.includes('stealth_heist')
+        line = canoe && quiet ? 'Tala’s canoe is on the sand. The radio on the wreck is awake, too.'
+          : canoe ? 'Tala’s canoe is on the sand, nose to the water. She has already packed.'
+          : quiet ? 'The radio on the wreck is awake. Somebody out there might be listening.'
+          : 'Beyond the breakers lies open water.'
       }
       for (const ending of story.availableEndings()) {
-        if (context.kind === (ending === 'burn_the_bag' ? 'campfire' : 'escape')) {
-          actions.push({ label: endings[ending][1], ending: true, run: () => { story.finish(ending) } })
+        if (context.kind === 'escape' ? ending === 'stealth_heist' || (ending === 'smart_escape' && context.at === 'cove')
+          : context.kind === 'campfire' && ending === 'burn_the_bag') {
+          // Somebody was given the flare. They are not going to miss this.
+          const lent = ending === 'burn_the_bag' && !s.inventory.includes('salvage_flare')
+          actions.push({ label: lent ? 'Burn the duffel, borrowed flare and all' : endings[ending][1], ending: true, run: () => { story.finish(ending) } })
         }
       }
       primary = actions.find(a => !a.disabled)
@@ -630,15 +743,17 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
       scene = !scene
       mark(dock, 'scene', scene ? 'b' : 'a')
     }
+    if (context?.kind === 'cave') story.discover('foundCaves')
     renderDock()
   }
   let purse: number | null = null
+  let ended: EndingId | null = null
+  let opening = true
   const unsubscribe = story.subscribe(s => {
     put(cash, money.format(s.cashAmount))
     put(tag, statusTags[s.bagState])
     put(held, items[s.heldItem])
-    const reading = 'Field notes · ' + [cash.textContent, tag.textContent, held.textContent].join(' · ')
-    if (notesToggle.getAttribute('aria-label') !== reading) notesToggle.setAttribute('aria-label', reading)
+    if (!s.ending) checkLead()
     if (purse !== null && s.cashAmount < purse) {
       // The ledger takes the loss without comment.
       spent.textContent = '−' + money.format(purse - s.cashAmount)
@@ -648,11 +763,19 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
           { opacity: 1, transform: 'translateY(0.2rem)', offset: 0.7 }, { opacity: 0, transform: 'translateY(1rem)' }], 2400)
     }
     purse = s.cashAmount
-    if (s.ending) showOutcome(s.ending)
+    // An ending found in a saved run was already played out: only one reached just now gets its scene
+    if (s.ending && s.ending !== ended) {
+      const id = s.ending
+      ended = id
+      waysOff.add(id)
+      if (opening || !options.onEnding) showOutcome(id)
+      else options.onEnding(id, () => { if (story.getState().ending === id) showOutcome(id) })
+    } else if (!s.ending) ended = null
     if (speech.open && !canSpeak()) speech.close()
     if (notes.open) renderNotes()
     renderDock()
   })
+  opening = false
   window.addEventListener('keydown', e => {
     // Register this UI before createWorldControls so its window-capture G shortcut
     // cannot open another dialog while the player is typing.
@@ -698,5 +821,9 @@ export function createInteractionUI(app: HTMLElement, options: InteractionOption
     for (const modal of [notes, speech, outcome]) if (modal.open) modal.close()
     root.remove()
   }
-  return { setContext, capture, dispose }
+  return {
+    setContext, capture, dispose,
+    /** Who is being asked something right now, from opening the box to the answer. */
+    get asking(): NpcId | null { return context?.kind === 'npc' && (speech.open || (pending && asked)) ? context.npcId : null },
+  }
 }

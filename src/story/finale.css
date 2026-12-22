@@ -1,0 +1,96 @@
+/* An ending playing: the world to the edges, two soft bars, one line of text and a way past it. */
+:is(body.finale, body.finale-last) :is(.ww-encounters > :not(dialog), .ww-heist, .ww-dock, #world-toggle, #sea-help, #depth, #whisper, #touch-controls, #control-hint, #skip-chute) {
+  visibility: hidden !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+}
+
+.finale {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  pointer-events: none;
+  color: #f4f2df;
+  font: 1rem/1.5 Georgia, 'Times New Roman', serif;
+}
+.finale[hidden] { display: none; }
+.finale::before, .finale::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  right: 0;
+  height: var(--bar, 8.5vh);
+  background: #02090d;
+  transition: transform 1.4s cubic-bezier(0.3, 0.7, 0.2, 1);
+}
+.finale::before { top: 0; transform: translateY(-101%); }
+.finale::after { bottom: 0; transform: translateY(101%); }
+.finale.on::before, .finale.on::after { transform: none; }
+
+.finale-line {
+  position: absolute;
+  z-index: 1;
+  left: 50%;
+  bottom: calc(var(--bar, 8.5vh) + 1.6rem);
+  width: min(34rem, calc(100vw - 3rem));
+  margin: 0;
+  transform: translateX(-50%);
+  text-align: center;
+  text-wrap: balance;
+  font-size: clamp(1.05rem, 0.9rem + 0.55vw, 1.4rem);
+  font-style: italic;
+  letter-spacing: 0.01em;
+  text-shadow: 0 0 2px rgb(3 14 20 / 0.8), 0 1px 3px rgb(3 14 20 / 0.75), 0 2px 22px rgb(3 14 20 / 0.85);
+  opacity: 0;
+  transition: opacity 0.4s ease;
+}
+.finale-line.on { opacity: 1; transition-duration: 0.9s; }
+/* A soft pool of dark behind the words: they get said over a camp fire and a sunrise. */
+.finale-line::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: -2.4rem -3.5rem -2.2rem;
+  background: radial-gradient(closest-side, rgb(3 14 20 / 0.62), rgb(3 14 20 / 0.42) 45%, transparent);
+}
+.finale-line b { display: block; margin-bottom: 0.1rem; font: 600 0.68rem/1.6 "Segoe UI", system-ui, sans-serif; letter-spacing: 0.2em; text-transform: uppercase; color: #9dd6bd; }
+.finale-line b:empty { display: none; }
+
+.finale-skip {
+  position: absolute;
+  z-index: 2;
+  right: max(0.9rem, env(safe-area-inset-right));
+  bottom: max(calc((var(--bar, 8.5vh) - 44px) / 2), env(safe-area-inset-bottom), 0.4rem);
+  min-width: 72px;
+  min-height: 44px;
+  padding: 0 1.1rem;
+  border: 0;
+  border-radius: 2rem;
+  background: none;
+  color: #dfe9e2;
+  font: 0.84rem/1 "Segoe UI", system-ui, sans-serif;
+  letter-spacing: 0.04em;
+  opacity: 0;
+  cursor: pointer;
+  pointer-events: none;
+  touch-action: manipulation;
+  transition: opacity 0.8s ease;
+}
+.finale.on .finale-skip { opacity: 0.66; pointer-events: auto; }
+.finale .finale-skip:hover, .finale .finale-skip:focus-visible { opacity: 1; }
+.finale-skip:focus-visible { outline: 2px solid #e9d6a4; outline-offset: -4px; }
+
+/* The last picture stays up. The card keeps to one side of it and lets it show. */
+body.finale-last .ww-ending::backdrop { background: linear-gradient(90deg, #06101800 34%, #06101859 72%, #0610187a); }
+body.finale-last .ww-ending { margin: auto max(4vw, 1.4rem) auto auto; background: linear-gradient(170deg, #0f2f36e0, #071a22eb); }
+@media (max-width: 820px), (max-aspect-ratio: 1/1) {
+  .finale { --bar: 6vh; }
+  body.finale-last .ww-ending::backdrop { background: linear-gradient(180deg, #06101800 38%, #06101866 66%, #06101890); }
+  body.finale-last .ww-ending { margin: auto auto max(0.8rem, env(safe-area-inset-bottom)); padding: 1.35rem 1.4rem 1.1rem; }
+  body.finale-last .ww-ending h2 { font-size: 1.75rem; }
+  body.finale-last .ww-ending p { margin: 0.8rem 0 1.1rem; }
+}
+@media (max-height: 460px) { .finale { --bar: 5vh; } }
+@media (prefers-reduced-motion: reduce) {
+  .finale::before, .finale::after, .finale-line, .finale-skip { transition-duration: 0.01s; }
+}

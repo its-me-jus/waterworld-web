@@ -20,7 +20,8 @@ function bindHold(button: HTMLButtonElement) {
     button.classList.remove('active')
   }
   button.addEventListener('pointerdown', e => {
-    if (id !== null || e.button !== 0) return
+    // A disabled button still hears pointers, so it has to turn them down itself
+    if (id !== null || e.button !== 0 || button.disabled) return
     e.preventDefault()
     id = e.pointerId
     button.setPointerCapture(id)
@@ -169,8 +170,15 @@ export function createTouchControls(parent: HTMLElement, toggleStance: () => voi
   window.addEventListener('orientationchange', reset)
   document.addEventListener('visibilitychange', () => { if (document.hidden) reset() })
 
+  let settle = 0
   function setMode(next: Mode, crouched: boolean) {
     if (mode === next && low === crouched) return
+    if (mode === 'glide') {
+      // Coming down on water, Dive appears where Flare is being pressed. It waits for that thumb to finish.
+      window.clearTimeout(settle)
+      diveButton.disabled = true
+      settle = window.setTimeout(() => { diveButton.disabled = false }, 1500)
+    }
     mode = next
     low = crouched
     rise.release()

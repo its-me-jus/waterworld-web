@@ -43,7 +43,9 @@ import { createWreck } from './wreck'
 import { createWorldControls, readDestination, type Destination } from './world-controls'
 import { createHeistIntro, createIslandSmoke } from './story/heist-intro'
 import { createFlyby } from './story/floatplane'
+import { createFinale } from './story/finale'
 import { createHeistProps } from './story/cash-bag'
+import type { Interactable } from './tribe/types'
 import { createTribeSim } from './tribe/tribe-sim'
 import { createShelter } from './tribe/shelter'
 import { spokenLine } from './tribe/expression'
@@ -55,6 +57,8 @@ import { createStoryState } from './ai/story-state'
 import { createNpcBrain } from './ai/npc-brain'
 import { createInteractionUI, type InteractionContext } from './ai/interaction-ui'
 import { createEarpiece } from './ai/earpiece'
+import { atEase } from './ai/progress'
+import type { NpcId } from './ai/contract'
 
 const app = document.querySelector<HTMLDivElement>('#app')
 if (!app) throw new Error('#app missing')
@@ -288,6 +292,7 @@ const climate = createClimate({
   flashes: !reducedMotion && params.get('flashes') !== '0',
   storm: params.has('storm') ? Number(params.get('storm')) : undefined,
 })
+const openingClock = climate.getElapsed()
 motionPreference.addEventListener('change', e => {
   if (e.matches) climate.setFlashes(false)
 })
@@ -296,7 +301,7 @@ motionPreference.addEventListener('change', e => {
 // Whispers attach after the HUD exists (see glassWhisper below).
 let glassWhisper: ((text: string) => void) | null = null
 const sea = createSeaState({
-  onGlassOff: () => glassWhisper?.('The sea lies flat and clear.'),
+  onGlassOff: () => glassWhisper?.('The wind lets go of the water.'),
   onSwellUp: () => glassWhisper?.('The swell finds its shape again.'),
 })
 if (params.has('calm')) sea.pinCalm()
@@ -466,9 +471,12 @@ swimmer.setGroundSampler(floorBelowPlayer)
 // that asks for a specific place — ?x= ?z= ?yaw= ?pitch= ?depth=, the headless
 // screenshot script, ?chute=0 — skips it and spawns in the water as before;
 // ?chute=1 forces it, ?alt= sets the opening height.
+const story = createStoryState()
+/** A run that was over when the page was closed. Its card comes up again, on the beach and not over a new drop. */
+const alreadyOver = !startingPlace && story.getState().ending !== null
 const wantChute =
   params.get('chute') === '1' ||
-  (params.get('chute') !== '0' && !startingPlace &&
+  (params.get('chute') !== '0' && !startingPlace && !alreadyOver &&
     !navigator.webdriver &&
     !['x', 'z', 'yaw', 'pitch', 'depth', 'film'].some((k) => params.has(k)))
 const chute = createParachute(scene)
@@ -680,9 +688,9 @@ const heistProps = createHeistProps(scene, {
   tidalCaves,
   lowPower,
 })
-const story = createStoryState()
 const brain = createNpcBrain(story)
 const earpiece = createEarpiece()
+if (wantChute) earpiece.falling()
 
 function syncPropsFromStory() {
   const s = story.getState()
@@ -700,10 +708,11 @@ function syncPropsFromStory() {
 }
 syncPropsFromStory()
 
+let finale: ReturnType<typeof createFinale> | null = null
 let prevEnding = story.getState().ending
 story.subscribe((s) => {
+  finale?.setReady(story.availableEndings())
   if (s.ending === 'burn_the_bag' && prevEnding !== 'burn_the_bag') {
-    heistProps.burnCashBills(places.campFire, 60)
     heistProps.bag.drop(places.campFire)
   }
   prevEnding = s.ending
@@ -744,6 +753,12 @@ const tribe = createTribeSim(scene, {
   voiceLevel: (id): number => islandSound.voiceLevel(id),
 })
 
+/** Wads on the fire this run: the camp takes the first one differently from the third. */
+let burns = story.getState().flags.burnedCash ? 1 : 0
+const showEase = () => { for (const id of ['kael', 'tala', 'oru'] as const) tribe.setAtEase(id, atEase(story.getState(), id)) }
+showEase()
+story.subscribe(showEase)
+
 const hearthRoof = createShelter(scene, places.campFire, tribe.layout.approachX, tribe.layout.approachZ, island.meshHeightAt, lowPower)
 rain.setHearth(places.campFire)
 
@@ -763,6 +778,24 @@ const islandSound = createIslandSound({
   voices: params.get('voices') !== '0',
   enabled: params.get('tribesound') !== '0',
 })
+
+// How a run ends: played out in the world before the card comes up
+finale = createFinale(app, scene, {
+  island,
+  places,
+  reefWreck: { position: reefWreck.position, yaw: reefWreck.yaw },
+  climate,
+  npcs: tribe.npcs,
+  seaAt: (x, z, t) => sampleOcean(x, z, t).y,
+  groundAt,
+  output: () => oceanAudio.getWorldOutput(),
+  onCut: () => { film.freshEnv = true },
+  lowPower,
+  reducedMotion: () => reducedMotion,
+  moon: { dir: skyRig.moonDir, body: skyRig.moon },
+})
+finale.setReady(story.availableEndings())
+let finaleHeld = false
 
 const heistIntro = createHeistIntro(app, {
   enabled: wantChute && !film.on,
@@ -849,6 +882,11 @@ function travelTo(place: Destination) {
     lagoon: { x: 804, z: -437, yaw: -0.63, pitch: -0.16 },
     reef: reefEntry,
     wreck: { x: wreck.group.position.x + 14, z: wreck.group.position.z + 16, yaw: 0.72, pitch: -0.3 },
+    // At the top of the one side of the Wanderer's rock that can be walked, facing her mast and the island
+    rock: {
+      x: THREE.MathUtils.lerp(wreck.perch.x, wreck.perchRamp.x, 0.26), z: THREE.MathUtils.lerp(wreck.perch.z, wreck.perchRamp.z, 0.26),
+      yaw: Math.atan2(wreck.perchRamp.x - wreck.perch.x, wreck.perchRamp.z - wreck.perch.z), pitch: -0.16,
+    },
     caves: tidalCaves.entrance,
   }
   Object.assign(player, spots[place])
@@ -859,6 +897,11 @@ function travelTo(place: Destination) {
   } else if (place === 'forest') {
     player.mode = 'walk'
     player.y = groundAt(player.x, player.z) + 1.62
+  } else if (place === 'rock') {
+    player.mode = 'walk'
+    player.y = groundAt(player.x, player.z) + 1.62
+    saidPerch = true
+    hud.whisper('Bare rock, and the Wanderer’s mast. The sea leaves things up here.')
   } else {
     player.y = Math.max(groundAt(player.x, player.z) + 1.62, seaY + (place === 'wreck' ? -6 : 1.5))
     if (place === 'caves') hud.whisper('Six metres down, the pale channel forks. The left arch runs deeper.', true)
@@ -869,6 +912,21 @@ const camForward = new THREE.Vector3()
 const billOrigin = new THREE.Vector3()
 const dropOrigin = new THREE.Vector3()
 const playerPosVec = new THREE.Vector3()
+/** How far off the middle of the view a spot is, left or right, in radians. */
+function offView(p: { x: number; z: number }) {
+  const turn = Math.atan2(-(p.x - player.x), -(p.z - player.z)) - player.yaw
+  return Math.abs(Math.atan2(Math.sin(turn), Math.cos(turn)))
+}
+/** A thing and somebody are both within reach: is it the thing you mean? */
+function handier(hit: Interactable, who: NpcId, distance: number) {
+  if (hit.kind === 'campfire') {
+    // They sit round it, so go by where you are looking, and then by how close you have come to the fire
+    const fire = offView(places.campFire), them = offView(tribe.npcs.find((n) => n.id === who)!.rig.root.position)
+    return hit.distance < 3.4 && (fire < them - 0.35 || (hit.distance < 2.3 && fire < them + 0.35))
+  }
+  // Something lying at your feet can be picked up whoever is standing by
+  return hit.kind === 'totem' ? hit.distance < 3.4 && hit.distance < distance - 0.3 : hit.distance < 3
+}
 const tribePlayer: TribePlayerState = { x: 0, y: 0, z: 0, yaw: 0, speed: 0, crouched: false, mode: 'walk' }
 
 // Mount interactionUI before createWorldControls so its KeyG guard protects Speak/Ask input.
@@ -907,9 +965,19 @@ interactionUI = film.on ? null : createInteractionUI(app, {
       if (story.getState().bagState === 'stashed_caves') heistProps.bag.stashInCaves()
       else heistProps.bag.pickUp()
     } else if (ctx.kind === 'dropped_bag') heistProps.bag.pickUp()
-    else if (ctx.kind === 'campfire') heistProps.burnCashBills(places.campFire, 24)
+    else if (ctx.kind === 'campfire') {
+      heistProps.burnCashBills(places.campFire, 24)
+      tribe.witness({ kind: 'burn', count: ++burns, x: places.campFire.x, z: places.campFire.z })
+    }
+  },
+  onEnding(id, done) {
+    if (!finale) return done()
+    playerCrouched = false
+    hud.clear()
+    finale.play(id, story.getState(), done)
   },
   onWashAshore() {
+    finale?.end()
     playerCrouched = false
     tribe.resetEncounters()
     earpiece.reset()
@@ -921,10 +989,15 @@ interactionUI = film.on ? null : createInteractionUI(app, {
     syncPropsFromStory()
   },
   onFreshDrop() {
+    finale?.end()
+    burns = 0
     playerCrouched = false
     tribe.resetEncounters()
     heistProps.resetProps()
     earpiece.reset()
+    earpiece.falling()
+    // A new run is a new morning
+    climate.setElapsed(openingClock)
     saidShore = false
     saidPerch = false
     firstDive = false
@@ -960,6 +1033,7 @@ const worldControls = film.on ? null : createWorldControls(app, {
   travelTo,
 })
 if (startingPlace && !wantChute) travelTo(startingPlace)
+else if (alreadyOver && !wantChute) landOnBeach()
 function portraitStage() {
   // Clear of the driftwood near the landing point, with the wreck over the shoulder.
   const x = player.x + outward.y * 5.8
@@ -1011,6 +1085,7 @@ if (import.meta.env.DEV) {
       interactionUI,
       campSmoke,
       heistIntro,
+      finale,
       audio: oceanAudio,
       islandSound,
     },
@@ -1043,7 +1118,7 @@ let approachFov = 46
 function setLens() {
   const glide = chute.active && !film.pose && !reducedMotion
     ? THREE.MathUtils.smoothstep(player.y, 86, 265) : 0
-  const lens = portraits ? 30 : THREE.MathUtils.lerp(walkingFov, approachFov, glide)
+  const lens = portraits ? 30 : finaleHeld && finale ? finale.shot.fov : THREE.MathUtils.lerp(walkingFov, approachFov, glide)
   if (Math.abs(camera.fov - lens) > 0.0001) {
     camera.fov = lens
     camera.updateProjectionMatrix()
@@ -1206,7 +1281,7 @@ function frame() {
 
   touch.apply(input)
   desktop.mergeKeys(input)
-  if (portraits || worldControls?.open || document.querySelector('dialog[open]')) {
+  if (portraits || finale?.active || worldControls?.open || document.querySelector('dialog[open]')) {
     if (!inDialog) {
       touch.reset()
       desktop.clearKeys()
@@ -1274,6 +1349,13 @@ function frame() {
   // for judging the island's shape. Dev only; the swimmer stays below.
   if (flyLift) camera.position.y += flyLift
   portraits?.update(dt, t, camera.aspect)
+  finale?.update(dt, t, weather, camera.aspect)
+  if (finale && finale.active !== finaleHeld) {
+    finaleHeld = finale.active
+    film.pose = finaleHeld ? finale.shot : null
+    swimmer.setHidden(finaleHeld)
+  }
+  if (finaleHeld) setLens()
   if (film.pose) {
     // The swimmer goes where the camera is, so the sea, the island's detail
     // and the sound all centre on the shot
@@ -1281,7 +1363,7 @@ function frame() {
     player.x = p.x
     player.z = p.z
     camera.position.set(p.x, p.y, p.z)
-    camera.rotation.set(p.pitch, p.yaw, 0, 'YXZ')
+    camera.rotation.set(p.pitch, p.yaw, finaleHeld && finale ? finale.shot.roll : 0, 'YXZ')
     const sy = sampleOcean(p.x, p.z, t).y
     const under = p.y < sy
     Object.assign(view, {
@@ -1382,9 +1464,11 @@ function frame() {
 
   const showDiver = tracking && !chute.active
   swimmer.update(dt, t, view, player.pitch + player.viewPitch, player.roll, showDiver, player.crouch)
-  if (film.on) swimmer.setHidden(true)
+  if (film.on || finaleHeld) swimmer.setHidden(true)
 
   skyRig.update(t, weather)
+  // A scene by moonlight asks for a longer exposure and a stronger key
+  if (finaleHeld && finale) skyRig.sunLight.intensity *= finale.shot.key ?? 1
   // Low morning sunlight still reaches the ridge while the coves are in
   // blue skylight. The effect fades in a squall or as the sun climbs.
   const grazing = weather.daylight * (1 - weather.storm) *
@@ -1540,6 +1624,7 @@ function frame() {
   post.grade.exposure = underwater
     ? 0.92 - murk * 0.2 - (1 - weather.daylight) * 0.14
     : 1.35 - weather.daylight * 0.4 + weather.storm * 0.15
+  if (finaleHeld && finale) post.grade.exposure *= finale.shot.exposure ?? 1
 
   // The grade is where the day gets its mood. Above water it runs a warm-
   // highlight / cool-shadow split that widens at dusk; below it goes cold and
@@ -1692,16 +1777,18 @@ function frame() {
   tribePlayer.speed = view.speed
   tribePlayer.crouched = playerCrouched
   tribePlayer.mode = chute.active ? 'glide' : view.walking ? 'walk' : 'swim'
-  if (!portraits) tribe.update(dt, t, tribePlayer, weather, currentStory.heldItem, currentStory.bagState === 'carried', camera)
+  if (!portraits && !finaleHeld) tribe.update(dt, t, tribePlayer, weather, currentStory.heldItem, currentStory.bagState === 'carried', camera)
   heistProps.update(dt, t, weather, camera.position, tribe.stoke)
   islandSound.update(dt, camera, view.submersion, weather.rain, oceanState.tide)
   portraits?.afterAudio()
-  const vinceLine = earpiece.update(view.walking ? view.groundY : 0, currentStory, onLand && !chute.active)
+  const vinceLine = chute.active
+    ? (heistIntro.playing ? null : earpiece.dropLine(chute.height, currentStory))
+    : earpiece.update(view.walking ? view.groundY : 0, currentStory, onLand)
   if (vinceLine) hud.whisper(vinceLine)
 
   if (interactionUI) {
     let nextCtx: InteractionContext | null = null
-    if (!film.on && !chute.active && !heistIntro.playing) {
+    if (!film.on && !finaleHeld && !chute.active && !heistIntro.playing) {
       playerPosVec.set(player.x, player.y, player.z)
       const nearest = tribe.getNearestNpc(playerPosVec)
       const kaelHostile =
@@ -1743,20 +1830,23 @@ function frame() {
         }
       }
       const endings = story.availableEndings()
-      const atEscape =
-        (endings.includes('smart_escape') || endings.includes('stealth_heist')) &&
-        (playerPosVec.distanceTo(places.landing) < 20 || playerPosVec.distanceTo(reefWreck.position) < 35)
+      const quiet = endings.includes('stealth_heist')
+      const escape = (quiet || endings.includes('smart_escape')) && playerPosVec.distanceTo(places.landing) < 20 ? 'cove'
+        : quiet && playerPosVec.distanceTo(reefWreck.position) < 35 ? 'wreck' : null
+      // Somebody being asked a question stays put, and stays who you are talking to
+      const asking = interactionUI.asking
+      if (asking) tribe.attend(asking)
 
       if (kaelHostile && nearest && nearest.distance < 12) {
         nextCtx = npcCtx()
       } else if (heistProps.bag.canStashAt(camera.position)) {
         nextCtx = { kind: 'cave' }
-      } else if (hit && hitCtx && (!nearest || nearest.distance >= 7.5 || (hit.distance < 3.4 && hit.distance < nearest.distance - 0.3))) {
+      } else if (hit && hitCtx && asking !== nearest?.id && (!nearest || nearest.distance >= 7.5 || handier(hit, nearest.id, nearest.distance))) {
         nextCtx = hitCtx
       } else if (nearest && nearest.distance < 7.5) {
         nextCtx = npcCtx()
-      } else if (atEscape) {
-        nextCtx = { kind: 'escape' }
+      } else if (escape) {
+        nextCtx = { kind: 'escape', at: escape }
       } else if (hitCtx) {
         nextCtx = hitCtx
       }
